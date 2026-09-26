@@ -29,7 +29,7 @@ from src.resnet_lddmm.resnet_flow.io import (
 )
 from src.resnet_lddmm.resnet_flow.losses.data_terms import IsometryLoss
 from src.resnet_lddmm.resnet_flow.losses.terms import procrustes_rotation
-from src.resnet_lddmm.resnet_flow.trajectory import Trajectory
+from src.resnet_lddmm.integrators.trajectory import Trajectory
 
 
 def ellipse(a, b, n=40, bend=0.0):

@@ -7,7 +7,7 @@ import torch.nn as nn
 from torch import Tensor
 
 from src.resnet_lddmm.learning.losses.losses import chamfer_loss
-from src.resnet_lddmm.resnet_flow.trajectory import Trajectory
+from src.resnet_lddmm.integrators.trajectory import Trajectory
 
 
 class RegistrationLoss(nn.Module, abc.ABC):

@@ -1,8 +1,9 @@
 # Stochastic ResNet-LDDMM: architecture and implementation plan
 
 Status (2026-09-26, branch `phase1-realization`): Phase 1 done; Phase 2 done (the
-noise primitives live in `src/noise_fields/`, see §3); Phase 6 done (the flow is
-dimension-agnostic, see below). Phase 0: git and golden regression tests done; the
+noise primitives live in `src/noise_fields/`, see §3); integrators built in
+`src/resnet_lddmm/integrators/` but not yet wired into the flow (Phase 3 note);
+Phase 6 done (the flow is dimension-agnostic, see below). Phase 0: git and golden regression tests done; the
 `jacobian_determinants` fix is still open.
 Scope: add Eulerian (Kunita / Holm) noise to the existing neural-network flow.
 Out of scope: momentum (q, p) dynamics and stochastic EPDiff shooting. The drift stays
@@ -337,6 +338,16 @@ Tests:
 **Exit:** all primitives tested in isolation.
 
 ### Phase 3: stochastic integration
+
+**Integrators done; wiring open.** Instead of the Lie splitting of §1, the package
+`src/resnet_lddmm/integrators/` has four unsplit schemes on one `Dynamics` (drift
+network + code, noise field + path): `Euler` (bit-identical to `ForwardEuler` /
+`ModifiedEuler`), `EulerMaruyama` (with the Itô correction, so it solves the same
+Stratonovich model), `Heun`, and `ReversibleHeun` via torchsde (one solve per drift
+block so steps never straddle two ResNet blocks; optional reversible adjoint).
+`Trajectory` moved into the package. `NeuralODEFlow` still uses the old
+`resnet_flow/integrators.py`; the noise-side `FrozenFieldFlow` / `NoiseDriver` are
+unused by the new schemes. Tested in `tests/test_integrators.py`.
 
 1. Add `NoiseDriver` and `NullDriver` (§3). (Done with Phase 2.)
 2. `ForwardEuler` and `ModifiedEuler` accept a driver. Forward: drift step, then

@@ -22,7 +22,7 @@ from src.resnet_lddmm.resnet_flow.config import ExperimentCfg
 from src.resnet_lddmm.resnet_flow.io import FrameTransform, Shape
 from src.resnet_lddmm.resnet_flow.losses.mapping_error import apply_pose
 from src.resnet_lddmm.resnet_flow.runner import build_flow, set_default_dtype
-from src.resnet_lddmm.resnet_flow.trajectory import Trajectory
+from src.resnet_lddmm.integrators.trajectory import Trajectory
 
 
 @dataclass(frozen=True)
