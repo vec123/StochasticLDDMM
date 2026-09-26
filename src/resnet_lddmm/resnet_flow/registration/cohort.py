@@ -5,6 +5,7 @@ import torch.nn as nn
 from src.resnet_lddmm.learning.losses.composer import LossComposer
 from src.resnet_lddmm.resnet_flow.losses.terms import LossContext
 from src.resnet_lddmm.resnet_flow.losses import BidirectionalMappingError
+from src.resnet_lddmm.resnet_flow.registration.full_resolution import full_resolution_trajectories
 
 
 class CohortRegistration:
@@ -15,9 +16,12 @@ class CohortRegistration:
     optimizer parameter groups: flow Θ with weight decay, codes Z without
     (since code regularization flows through the composer for visibility).
     Implements the four-method protocol (state_dict, load_state_dict, train, eval).
+
+    Each step binds the flow to the batch's codes ONCE (``flow.realize``) and hands
+    that realization to every consumer -- see PairRegistration.
     """
 
-    def __init__(self, flow, code_source, data_term, mapping_error, composer, optimizer, iso_loss=None, augmentation=None, use_encoder_pose=False, loss_terms=None):
+    def __init__(self, flow, code_source, data_term, mapping_error, composer, optimizer, iso_loss=None, augmentation=None, use_encoder_pose=False, loss_terms=None, save_full=False):
         """Initialize the cohort registration stepper.
 
         Args:
@@ -31,6 +35,8 @@ class CohortRegistration:
             augmentation: Augmentation instance (optional; defaults to NoAugmentation)
             use_encoder_pose: bool, whether to extract and apply encoder pose from code_source
             loss_terms: dict of {name: term module} from cfg.loss.terms (optional)
+            save_full: record each step's full-resolution trajectories for export
+                (loss.save_full); only does work while the loss subsamples
         """
         self.flow = flow
         self.code_source = code_source
@@ -46,8 +52,12 @@ class CohortRegistration:
             from src.resnet_lddmm.resnet_flow.augmentation.none import NoAugmentation
             self.augmentation = NoAugmentation()
         self.is_bidirectional = isinstance(mapping_error, BidirectionalMappingError)
+        self.save_full = save_full
         self.backward_traj = None
         self.augmented_sample_batch = None  # Store augmented sample batch for logger access
+        self.last_phi = None  # The step's FlowRealization, for callbacks
+        self.last_fwd_traj_full = None  # Full-resolution trajectories when save_full
+        self.last_bwd_traj_full = None
 
     def _values(self, template, sample_batch):
         """Compute trajectory and per-term loss values.
@@ -80,8 +90,12 @@ class CohortRegistration:
         if self.use_encoder_pose and hasattr(self.code_source, 'get_pose'):
             encoder_pose = self.code_source.get_pose()
 
+        # The step's deformation, bound once: every consumer below applies THIS map.
+        phi = self.flow.realize(code)
+        self.last_phi = phi
+
         # Use mapping error strategy: flow deforms template to match augmented samples
-        data, kinetic = self.mapping_error(self.flow, self.data_term, template, augmented_sample_batch, code, encoder_pose=encoder_pose)
+        data, kinetic = self.mapping_error(phi, self.data_term, template, augmented_sample_batch, encoder_pose=encoder_pose)
 
         # Use trajectory computed by mapping_error (avoids double computation with subsampling)
         fwd_traj = self.mapping_error.last_fwd_traj
@@ -92,25 +106,28 @@ class CohortRegistration:
         else:
             self.backward_traj = None
 
+        if self.save_full:
+            self.last_fwd_traj_full, self.last_bwd_traj_full = full_resolution_trajectories(
+                phi, template, augmented_sample_batch, self.mapping_error.subsample_n,
+                self.is_bidirectional)
+
         values = {
             "data": data,
             "kinetic": kinetic,
             "code_reg": self.code_source.penalty(),
         }
 
-        # Add isometry loss if enabled
+        # Add isometry loss if enabled. The realization carries the code the
+        # trajectory was flowed with, which a conditioned field cannot do without.
         if self.iso_loss is not None:
-            # The code goes with it: a conditioned field cannot be evaluated
-            # without one, and it must be the code the trajectory was flowed with.
-            values["isometry"] = self.iso_loss(fwd_traj, self.flow.field, code)
+            values["isometry"] = self.iso_loss(fwd_traj, phi)
 
         # Configured extra terms (loss.terms). Each returns a scalar or None; the
         # composer skips None, so mode-dependent terms need no branch here. Adding
         # a term is a registry line plus config -- this block never changes.
         if self.loss_terms:
             ctx = LossContext(
-                flow=self.flow,
-                code=code,
+                phi=phi,
                 template_points=self.mapping_error.last_template_points,
                 sample_points=self.mapping_error.last_sample_points,
                 fwd_traj=fwd_traj,
@@ -278,143 +295,3 @@ class CohortRegistration:
         """Set flow and code source to evaluation mode."""
         self.flow.eval()
         self.code_source.eval()
-
-    def infer(self, new_shape, target, steps_adam, steps_lbfgs=0):
-        """Optimize code for a new shape with frozen flow (STEPS T29, T32 semi-amortised init).
-
-        Args:
-            new_shape: Shape object with .points [1, N, 3] and optional weights/faces
-            target: target template Shape with .points [1, M, 3]
-            steps_adam: number of Adam optimization steps
-            steps_lbfgs: number of L-BFGS steps after Adam (optional, default 0)
-
-        Returns:
-            optimized_code: Tensor [1, n_z], the inferred code for the new shape
-
-        This implements the DeepSDF auto-decoder test-time protocol: freeze Θ,
-        optimize only a fresh z. If code_source is EncoderCodes, initializes z from
-        encoder prediction (semi-amortised); otherwise initializes from N(0, 2/N_z·I).
-        Asserts flow is bit-identical before/after (frozen-decoder guarantee).
-        """
-        from src.resnet_lddmm.learning.loader.loaders import CohortBatch
-
-        # Snapshot flow state to verify it stays frozen
-        flow_state_before = {
-            name: param.data.clone() for name, param in self.flow.named_parameters()
-        }
-
-        # Freeze flow: disable gradients
-        for param in self.flow.parameters():
-            param.requires_grad = False
-
-        # Initialize code: try encoder first (T32 semi-amortised), fall back to random
-        n_z = self.code_source.n_z
-        device = next(self.flow.parameters()).device
-
-        # Create batch for new shape (needed for encoder or baseline)
-        source_batch = CohortBatch(
-            points=new_shape.points.to(device),
-            shape_ids=torch.tensor([0], dtype=torch.long, device=device),
-            weights=new_shape.weights.to(device) if hasattr(new_shape, "weights") and new_shape.weights is not None else None,
-            faces=[new_shape.faces] if hasattr(new_shape, "faces") and new_shape.faces is not None else [None],
-        )
-
-        # Check if code_source is EncoderCodes and can provide amortised init
-        try:
-            from src.resnet_lddmm.resnet_flow.codes.encoder import EncoderCodes
-            if isinstance(self.code_source, EncoderCodes):
-                # Use encoder to get initial code from new shape (semi-amortised)
-                z_init = self.code_source(source_batch)  # [1, n_z]
-            else:
-                # Fall back to random initialization
-                z_init = torch.randn(1, n_z, device=device) * (2.0 / n_z) ** 0.5
-        except (ImportError, AttributeError):
-            # EncoderCodes not available or different error; use random init
-            z_init = torch.randn(1, n_z, device=device) * (2.0 / n_z) ** 0.5
-
-        z_new = z_init.clone().detach()
-        z_new.requires_grad = True
-
-        # Create target batch (single point)
-        target_batch = CohortBatch(
-            points=target.points.to(device),
-            shape_ids=torch.tensor([0], dtype=torch.long, device=device),
-            weights=target.weights.to(device) if hasattr(target, "weights") and target.weights is not None else None,
-            faces=[target.faces] if hasattr(target, "faces") and target.faces is not None else [None],
-        )
-
-        # Use optimizer learning rate (shared across param groups)
-        lr = self.optimizer.param_groups[0]["lr"]
-        optimizer = torch.optim.Adam([z_new], lr=lr)
-
-        # Set to eval mode for inference (no dropout, stable BN)
-        self.flow.eval()
-        self.code_source.eval()
-
-        # Adam optimization loop
-        for _ in range(steps_adam):
-            optimizer.zero_grad()
-
-            # Forward pass: compute loss with frozen flow, variable z
-            with torch.enable_grad():
-                # Forward trajectory
-                fwd_traj = self.flow(source_batch.points, z_new)
-
-                # Backward trajectory (single template point broadcast)
-                tgt_broadcast = target_batch.points.expand(1, -1, -1)
-                bwd_traj = self.flow.inverse(tgt_broadcast, z_new)
-
-                # Data term: bidirectional (source→target and target→source)
-                data_fwd = self.data_term(fwd_traj.end, target_batch.points)
-                data_bwd = self.data_term(bwd_traj.end, source_batch.points)
-                data = data_fwd + data_bwd
-
-                # Kinetic energy: sum both directions
-                kinetic = fwd_traj.kinetic_energy() + bwd_traj.kinetic_energy()
-
-                # Code regularization: direct L2 on z (not through embedding table)
-                code_reg = (z_new ** 2).mean()
-
-                # Compose loss with same weights as training
-                values = {
-                    "data": data,
-                    "kinetic": kinetic,
-                    "code_reg": code_reg,
-                }
-                loss, _ = self.composer.compute(values)
-
-            loss.backward()
-            optimizer.step()
-
-        # Optional L-BFGS refinement (max_iter controls steps)
-        if steps_lbfgs > 0:
-            optimizer_lbfgs = torch.optim.LBFGS([z_new], max_iter=steps_lbfgs)
-
-            def closure():
-                optimizer_lbfgs.zero_grad()
-                fwd_traj = self.flow(source_batch.points, z_new)
-                tgt_broadcast = target_batch.points.expand(1, -1, -1)
-                bwd_traj = self.flow.inverse(tgt_broadcast, z_new)
-                data_fwd = self.data_term(fwd_traj.end, target_batch.points)
-                data_bwd = self.data_term(bwd_traj.end, source_batch.points)
-                data = data_fwd + data_bwd
-                kinetic = fwd_traj.kinetic_energy() + bwd_traj.kinetic_energy()
-                code_reg = (z_new ** 2).mean()
-                values = {"data": data, "kinetic": kinetic, "code_reg": code_reg}
-                loss, _ = self.composer.compute(values)
-                loss.backward()
-                return loss
-
-            optimizer_lbfgs.step(closure)
-
-        # Verify flow is frozen: bit-identical before/after
-        for name, param in self.flow.named_parameters():
-            assert torch.allclose(
-                param.data, flow_state_before[name], atol=1e-7
-            ), f"Flow param '{name}' was modified during infer()"
-
-        # Re-enable gradients on flow for future training
-        for param in self.flow.parameters():
-            param.requires_grad = True
-
-        return z_new.detach()

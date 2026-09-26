@@ -8,7 +8,6 @@ from torch import Tensor
 
 from src.resnet_lddmm.learning.losses.losses import chamfer_loss
 from src.resnet_lddmm.resnet_flow.trajectory import Trajectory
-from src.resnet_lddmm.resnet_flow.fields.base import VelocityField
 
 
 class RegistrationLoss(nn.Module, abc.ABC):
@@ -1068,8 +1067,12 @@ class FlowTerm(RegistrationLoss):
     """
 
     @abc.abstractmethod
-    def forward(self, trajectory: Trajectory, field: VelocityField) -> Tensor:
-        """Compute regularization loss on trajectory and field."""
+    def forward(self, trajectory: Trajectory, phi) -> Tensor:
+        """Compute regularization loss on a trajectory and the realization that made it.
+
+        ``phi`` is the step's FlowRealization: its field, evaluated with its code,
+        is the velocity field the trajectory was integrated from.
+        """
 
 
 class IsometryLoss(FlowTerm):
@@ -1125,16 +1128,15 @@ class IsometryLoss(FlowTerm):
         self.sample_points = sample_points
         self.detach_trajectory = detach_trajectory
 
-    def forward(self, trajectory: Trajectory, field: VelocityField,
-                code: Optional[Tensor] = None) -> Tensor:
+    def forward(self, trajectory: Trajectory, phi) -> Tensor:
         """Compute isometry penalty using finite differences for jacobian.
 
         Samples a subset of points to reduce computational cost.
 
-        ``code`` must be the SAME per-shape code the trajectory was integrated
-        with. A conditioned field's first layer takes [3 + n_z] inputs, so
-        omitting it is a shape error rather than a milder unconditioned
-        approximation.
+        ``phi`` is the FlowRealization the trajectory was integrated with; its
+        field is evaluated with its code, the SAME per-shape code that produced
+        the trajectory (a conditioned field's first layer takes [3 + n_z] inputs,
+        so it cannot be evaluated without one).
 
         ``detach_trajectory`` decides how far the gradient reaches. True (default)
         detaches both the trajectory and the code, leaving this a pure FIELD
@@ -1147,6 +1149,8 @@ class IsometryLoss(FlowTerm):
         points = trajectory.points.detach() if self.detach_trajectory else trajectory.points
         K = points.shape[0] - 1
         N = points.shape[2]
+        field = phi.field
+        code = phi.code
         if code is not None and self.detach_trajectory:
             code = code.detach()
 

@@ -211,15 +211,21 @@ class DeformationClient:
     # -- internals ---------------------------------------------------------
 
     def _integrate(self, points: Tensor) -> Trajectory:
-        """Run the flow, in one pass or in chunks of self.chunk_size points."""
-        if not self.chunk_size or points.shape[1] <= self.chunk_size:
-            return self.flow(points, self.code)
+        """Run ONE realization of the flow over the cloud, in chunks of self.chunk_size.
 
-        chunks = [self.flow(part, self.code)
-                  for part in torch.split(points, self.chunk_size, dim=1)]
-        # Concatenate along the POINT axis. Exact, because the guard in __init__
-        # has already established that each point's velocity is independent of
-        # which chunk its neighbours ended up in.
+        Every chunk is deformed by the same realization, so chunking cannot change
+        which map is applied -- only how many points go through it at once.
+        chunk_size 0 is a single chunk.
+        """
+        phi = self.flow.realize(self.code)
+        parts = torch.split(points, self.chunk_size or points.shape[1], dim=1)
+        chunks = [phi(part) for part in parts]
+        if len(chunks) == 1:
+            return chunks[0]
+
+        # Concatenate along the POINT axis. Exact up to float round-off, because the
+        # guard in __init__ has already established that each point's velocity is
+        # independent of which chunk its neighbours ended up in.
         return Trajectory(
             points=torch.cat([c.points for c in chunks], dim=2),
             velocities=torch.cat([c.velocities for c in chunks], dim=2),

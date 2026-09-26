@@ -165,19 +165,18 @@ class UnidirectionalMappingError:
     Supports optional random subsampling for computational efficiency on high-density shapes:
     both template and sample are subsampled to subsample_n points before data-term computation,
     but flow is only computed on subsampled template. Tracks full and subsampled vertex counts.
-    Optionally computes and stores full trajectory when save_full=True.
+    Full-resolution trajectories for export are the stepper's business, not this
+    loss's -- see registration.full_resolution.
     """
 
     pose_call_counter = 0  # Counter for pose transformation debugging
 
-    def __init__(self, subsample_n: Optional[int] = None, save_full: bool = False,
-                 pose_application: str = "post"):
+    def __init__(self, subsample_n: Optional[int] = None, pose_application: str = "post"):
         """Initialize mapping error.
 
         Args:
             subsample_n: if not None, randomly subsample source to this many points before flow.
                         Target shape is kept at full resolution.
-            save_full: if True, also compute and store trajectory on full source points
             pose_application: WHERE the encoder pose enters, relative to the flow.
 
                 "post" (default, the original behaviour)
@@ -208,12 +207,10 @@ class UnidirectionalMappingError:
                 f"pose_application must be 'post' or 'pre', got {pose_application!r}"
             )
         self.subsample_n = subsample_n
-        self.save_full = save_full
         self.pose_application = pose_application
         self.last_full_vertices = None  # Track full vertex count for logging
         self.last_subsample_vertices = None
         self.last_fwd_traj = None  # Store trajectory to avoid recomputation
-        self.last_fwd_traj_full = None  # Store full trajectory if save_full=True
         # Inputs configured loss terms read back (see losses/terms.py). The points
         # are the ones actually flowed; the pose is the EFFECTIVE one, after the
         # requires_grad filter below, so a term can never apply an element the data
@@ -255,15 +252,14 @@ class UnidirectionalMappingError:
         gathered = field if idx is None else field[idx]
         return gathered.unsqueeze(0)
 
-    def __call__(self, flow, data_term, template, sample, code, encoder_pose=None) -> Tuple[Tensor, Tensor]:
+    def __call__(self, phi, data_term, template, sample, encoder_pose=None) -> Tuple[Tensor, Tensor]:
         """Compute unidirectional mapping error.
 
         Args:
-            flow: NeuralODEFlow instance
+            phi: FlowRealization, the step's deformation (flow bound to its code)
             data_term: DataTerm instance
             template: batch with .points [B,N,3] (canonical reference, where flow starts)
             sample: batch with .points [B,M,3] (augmented input, encoder input)
-            code: [B, n_z] or None
             encoder_pose: Optional (rotation [B,3,3], translation [B,3]) tuple, or None
 
         Returns:
@@ -286,8 +282,7 @@ class UnidirectionalMappingError:
         pred_w = self._gather_field(self.template_field, template_idx)
 
         # Broadcast template to match code batch size (cohort: template [1,N,3], code [B,n_z])
-        if template_points.shape[0] == 1 and code is not None and code.shape[0] > 1:
-            template_points = template_points.expand(code.shape[0], -1, -1)
+        template_points = phi.expand(template_points)
 
         rotation, translation = None, None
         has_pose = encoder_pose is not None and (encoder_pose[0] is not None
@@ -313,7 +308,7 @@ class UnidirectionalMappingError:
             template_points = self._apply_encoder_pose(template_points, rotation, translation)
 
         # Flow on (possibly subsampled) template points
-        fwd = flow(template_points, code)
+        fwd = phi(template_points)
         self.last_fwd_traj = fwd  # Store for reuse (avoid double-computation in pair.py)
         # The points actually flowed, posed or not -- configured terms must reuse
         # these or their reference frame disagrees with the trajectory's.
@@ -323,15 +318,6 @@ class UnidirectionalMappingError:
         # "post": the flow output is rotated into the augmented frame for comparison.
         if has_pose and self.pose_application == "post":
             pred = self._apply_encoder_pose(pred, rotation, translation)
-
-        # Optionally compute full trajectory for export if save_full=True
-        if self.save_full and self.subsample_n is not None and self.subsample_n > 0:
-            template_full = template.points
-            if template_full.shape[0] == 1 and code is not None and code.shape[0] > 1:
-                template_full = template_full.expand(code.shape[0], -1, -1)
-            self.last_fwd_traj_full = flow(template_full, code)
-        else:
-            self.last_fwd_traj_full = None
 
         # Points, weights and normals share one draw, so tgt_w[i] stays the weight
         # OF sample_points[i] and sample_normals[i] stays ITS normal.
@@ -496,42 +482,38 @@ class BidirectionalMappingError:
     Supports optional random subsampling for computational efficiency on high-density shapes:
     both template and sample are subsampled to subsample_n points before data-term computation,
     but flows are computed on subsampled points. Tracks full and subsampled vertex counts.
-    Optionally computes and stores full trajectories when save_full=True.
+    Full-resolution trajectories for export are the stepper's business, not this
+    loss's -- see registration.full_resolution.
     """
 
     pose_call_counter = 0  # Counter for pose transformation debugging
 
-    def __init__(self, subsample_n: Optional[int] = None, save_full: bool = False):
+    def __init__(self, subsample_n: Optional[int] = None):
         """Initialize mapping error.
 
         Args:
             subsample_n: if not None, randomly subsample source and target to this many points each call
                         before their respective flows.
-            save_full: if True, also compute and store trajectories on full source/target points
         """
         self.subsample_n = subsample_n
-        self.save_full = save_full
         self.last_full_source_vertices = None
         self.last_full_target_vertices = None
         self.last_subsample_vertices = None
         self.last_fwd_traj = None  # Store trajectory to avoid recomputation
         self.last_bwd_traj = None
-        self.last_fwd_traj_full = None  # Store full trajectories if save_full=True
-        self.last_bwd_traj_full = None
         # Inputs configured loss terms read back (see losses/terms.py)
         self.last_template_points = None
         self.last_sample_points = None
         self.last_effective_pose = (None, None)
 
-    def __call__(self, flow, data_term, template, sample, code, encoder_pose=None) -> Tuple[Tensor, Tensor]:
+    def __call__(self, phi, data_term, template, sample, encoder_pose=None) -> Tuple[Tensor, Tensor]:
         """Compute bidirectional mapping error.
 
         Args:
-            flow: NeuralODEFlow instance (must support .inverse())
+            phi: FlowRealization, the step's deformation; its inverse maps the sample back
             data_term: DataTerm instance
             template: batch with .points [B,N,3] (canonical reference)
             sample: batch with .points [B,M,3] (augmented input)
-            code: [B, n_z] or None
             encoder_pose: Optional (rotation [B,3,3], translation [B,3]) tuple, or None
 
         Returns:
@@ -563,32 +545,16 @@ class BidirectionalMappingError:
             self.last_subsample_vertices = None
 
         # Broadcast template/sample to match code batch size (cohort: one is [1,N,3], code is [B,n_z])
-        if template_points.shape[0] == 1 and code is not None and code.shape[0] > 1:
-            template_points = template_points.expand(code.shape[0], -1, -1)
-        if sample_points.shape[0] == 1 and code is not None and code.shape[0] > 1:
-            sample_points = sample_points.expand(code.shape[0], -1, -1)
+        template_points = phi.expand(template_points)
+        sample_points = phi.expand(sample_points)
 
         # Flow on (possibly subsampled) template and sample
-        fwd = flow(template_points, code)
-        bwd = flow.inverse(sample_points, code)
+        fwd = phi(template_points)
+        bwd = phi.inverse(sample_points)
         self.last_fwd_traj = fwd  # Store for reuse (avoid double-computation in cohort.py)
         self.last_bwd_traj = bwd
         self.last_template_points = template_points  # what configured terms must reuse
         self.last_effective_pose = (None, None)
-
-        # Optionally compute full trajectories for export if save_full=True
-        if self.save_full and self.subsample_n is not None and self.subsample_n > 0:
-            template_full = template.points
-            sample_full = sample.points
-            if template_full.shape[0] == 1 and code is not None and code.shape[0] > 1:
-                template_full = template_full.expand(code.shape[0], -1, -1)
-            if sample_full.shape[0] == 1 and code is not None and code.shape[0] > 1:
-                sample_full = sample_full.expand(code.shape[0], -1, -1)
-            self.last_fwd_traj_full = flow(template_full, code)
-            self.last_bwd_traj_full = flow.inverse(sample_full, code)
-        else:
-            self.last_fwd_traj_full = None
-            self.last_bwd_traj_full = None
 
         # Apply encoder pose if provided (transforms endpoints to augmented frame for comparison)
         fwd_end = fwd.end

@@ -5,6 +5,7 @@ from src.resnet_lddmm.learning.losses.composer import LossComposer
 from src.resnet_lddmm.resnet_flow.losses.terms import LossContext
 from src.resnet_lddmm.resnet_flow.losses import BidirectionalMappingError
 from src.resnet_lddmm.resnet_flow.io import Shape
+from src.resnet_lddmm.resnet_flow.registration.full_resolution import full_resolution_trajectories
 
 
 class PairRegistration:
@@ -14,9 +15,13 @@ class PairRegistration:
     data and kinetic terms. Optionally includes code regularization and isometry loss.
     Implements both the training loop (train_step) and the four-method protocol
     (state_dict, load_state_dict, train, eval) for reused callbacks.
+
+    Each step binds the flow to its code ONCE (``flow.realize``) and hands that
+    realization to every consumer, so the mapping error, the configured terms and
+    the full-resolution export all apply the same map.
     """
 
-    def __init__(self, flow, code_source, data_term, mapping_error, composer, optimizer, iso_loss=None, augmentation=None, use_encoder_pose=False, loss_terms=None):
+    def __init__(self, flow, code_source, data_term, mapping_error, composer, optimizer, iso_loss=None, augmentation=None, use_encoder_pose=False, loss_terms=None, save_full=False):
         """Initialize the registration stepper.
 
         Args:
@@ -30,6 +35,8 @@ class PairRegistration:
             augmentation: Augmentation instance (optional; defaults to NoAugmentation)
             use_encoder_pose: bool, whether to extract and apply encoder pose from code_source
             loss_terms: dict of {name: term module} from cfg.loss.terms (optional)
+            save_full: record each step's full-resolution trajectories for export
+                (loss.save_full); only does work while the loss subsamples
         """
         self.flow = flow
         self.code_source = code_source
@@ -45,8 +52,12 @@ class PairRegistration:
             from src.resnet_lddmm.resnet_flow.augmentation.none import NoAugmentation
             self.augmentation = NoAugmentation()
         self.is_bidirectional = isinstance(mapping_error, BidirectionalMappingError)
+        self.save_full = save_full
         self.backward_traj = None  # Stored when bidirectional
         self.augmented_sample = None  # Store augmented sample for logger access
+        self.last_phi = None  # The step's FlowRealization, for callbacks
+        self.last_fwd_traj_full = None  # Full-resolution trajectories when save_full
+        self.last_bwd_traj_full = None
 
     def _values(self, template, sample):
         """Compute trajectory and per-term loss values.
@@ -83,9 +94,13 @@ class PairRegistration:
         if self.use_encoder_pose and hasattr(self.code_source, 'get_pose'):
             encoder_pose = self.code_source.get_pose()
 
+        # The step's deformation, bound once: every consumer below applies THIS map.
+        phi = self.flow.realize(code)
+        self.last_phi = phi
+
         # Use mapping error strategy: flow deforms template to match augmented sample
         # template is the canonical reference (fixed), sample is what we compare against
-        data, kinetic = self.mapping_error(self.flow, self.data_term, template, augmented_sample, code, encoder_pose=encoder_pose)
+        data, kinetic = self.mapping_error(phi, self.data_term, template, augmented_sample, encoder_pose=encoder_pose)
 
         # Use trajectory computed by mapping_error (avoids double computation with subsampling)
         fwd_traj = self.mapping_error.last_fwd_traj
@@ -96,25 +111,28 @@ class PairRegistration:
         else:
             self.backward_traj = None
 
+        if self.save_full:
+            self.last_fwd_traj_full, self.last_bwd_traj_full = full_resolution_trajectories(
+                phi, template, augmented_sample, self.mapping_error.subsample_n,
+                self.is_bidirectional)
+
         values = {
             "data": data,
             "kinetic": kinetic,
             "code_reg": self.code_source.penalty(),
         }
 
-        # Add isometry loss if enabled
+        # Add isometry loss if enabled. The realization carries the code the
+        # trajectory was flowed with, which a conditioned field cannot do without.
         if self.iso_loss is not None:
-            # The code goes with it: a conditioned field cannot be evaluated
-            # without one, and it must be the code the trajectory was flowed with.
-            values["isometry"] = self.iso_loss(fwd_traj, self.flow.field, code)
+            values["isometry"] = self.iso_loss(fwd_traj, phi)
 
         # Configured extra terms (loss.terms). Each returns a scalar or None; the
         # composer skips None, so mode-dependent terms need no branch here. Adding
         # a term is a registry line plus config -- this block never changes.
         if self.loss_terms:
             ctx = LossContext(
-                flow=self.flow,
-                code=code,
+                phi=phi,
                 template_points=self.mapping_error.last_template_points,
                 sample_points=self.mapping_error.last_sample_points,
                 fwd_traj=fwd_traj,

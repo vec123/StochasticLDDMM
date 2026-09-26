@@ -784,9 +784,9 @@ def _build_pair(cfg, flow, data_term, composer, iso_loss, augmentation, use_enco
     # Create mapping error strategy after knowing source size
     subsample_n = cfg.loss.resolve_subsample_count(source_norm.points.shape[1])
     if cfg.loss.direction == "bidirectional":
-        mapping_error = BidirectionalMappingError(subsample_n=subsample_n if subsample_n > 0 else None, save_full=cfg.loss.save_full)
+        mapping_error = BidirectionalMappingError(subsample_n=subsample_n if subsample_n > 0 else None)
     else:  # default to forward
-        mapping_error = UnidirectionalMappingError(subsample_n=subsample_n if subsample_n > 0 else None, save_full=cfg.loss.save_full, pose_application=cfg.pose_application)
+        mapping_error = UnidirectionalMappingError(subsample_n=subsample_n if subsample_n > 0 else None, pose_application=cfg.pose_application)
 
     _add_field_weighted_chamfer(cfg, source_norm, target_norm, transform, mapping_error, data_term)
 
@@ -819,7 +819,7 @@ def _build_pair(cfg, flow, data_term, composer, iso_loss, augmentation, use_enco
     ], lr=cfg.train.lr)
 
     # Create stepper
-    stepper = PairRegistration(flow, code_source, data_term, mapping_error, composer, optimizer, iso_loss=iso_loss, augmentation=augmentation, use_encoder_pose=use_encoder_pose, loss_terms=loss_terms)
+    stepper = PairRegistration(flow, code_source, data_term, mapping_error, composer, optimizer, iso_loss=iso_loss, augmentation=augmentation, use_encoder_pose=use_encoder_pose, loss_terms=loss_terms, save_full=cfg.loss.save_full)
 
     # Dump config to output dir
     _dump_config(cfg, "pair")
@@ -865,9 +865,9 @@ def _build_cohort(cfg, flow, data_term, composer, iso_loss, augmentation, use_en
     # Create mapping error strategy after knowing source size (use first shape)
     subsample_n = cfg.loss.resolve_subsample_count(cohort_norm[0].points.shape[1])
     if cfg.loss.direction == "bidirectional":
-        mapping_error = BidirectionalMappingError(subsample_n=subsample_n if subsample_n > 0 else None, save_full=cfg.loss.save_full)
+        mapping_error = BidirectionalMappingError(subsample_n=subsample_n if subsample_n > 0 else None)
     else:  # default to forward
-        mapping_error = UnidirectionalMappingError(subsample_n=subsample_n if subsample_n > 0 else None, save_full=cfg.loss.save_full, pose_application=cfg.pose_application)
+        mapping_error = UnidirectionalMappingError(subsample_n=subsample_n if subsample_n > 0 else None, pose_application=cfg.pose_application)
 
     # Create loader for cohort
     loader = CohortBatchLoader(cohort_norm, target_norm, batch_size=cfg.train.batch)
@@ -882,7 +882,7 @@ def _build_cohort(cfg, flow, data_term, composer, iso_loss, augmentation, use_en
     ], lr=cfg.train.lr)
 
     # Create stepper
-    stepper = CohortRegistration(flow, code_source, data_term, mapping_error, composer, optimizer, iso_loss=iso_loss, augmentation=augmentation, use_encoder_pose=use_encoder_pose, loss_terms=loss_terms)
+    stepper = CohortRegistration(flow, code_source, data_term, mapping_error, composer, optimizer, iso_loss=iso_loss, augmentation=augmentation, use_encoder_pose=use_encoder_pose, loss_terms=loss_terms, save_full=cfg.loss.save_full)
 
     # Dump config to output dir
     _dump_config(cfg, "cohort")

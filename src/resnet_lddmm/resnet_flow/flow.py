@@ -1,5 +1,6 @@
 """NeuralODEFlow: facade combining a velocity field with forward and inverse integrators."""
 
+import abc
 from typing import Optional
 import torch
 import torch.nn as nn
@@ -7,10 +8,53 @@ from torch import Tensor
 
 from src.resnet_lddmm.resnet_flow.fields.base import VelocityField
 from src.resnet_lddmm.resnet_flow.integrators import Integrator
+from src.resnet_lddmm.resnet_flow.realization import FlowRealization
 from src.resnet_lddmm.resnet_flow.trajectory import Trajectory
 
 
-class NeuralODEFlow(nn.Module):
+class Flow(nn.Module, abc.ABC):
+    """A deformation flow, applied ONLY through a realization.
+
+    ``flow.realize(code)`` binds the code once; the realization is what deforms
+    points, forward and inverse. Calling the flow directly raises, so no consumer
+    can deform points with a code (or, later, a noise path) of its own -- see
+    FlowRealization.
+    """
+
+    def realize(self, code: Optional[Tensor] = None) -> FlowRealization:
+        """Bind this flow to a code: the map one training step applies everywhere.
+
+        Args:
+            code: [B, n_z] per-shape code, or None for an unconditioned field
+
+        Returns:
+            FlowRealization
+        """
+        return FlowRealization(self, code)
+
+    def forward(self, *args, **kwargs):
+        raise TypeError(
+            f"{type(self).__name__} is applied through a realization: "
+            f"flow.realize(code)(points), or .inverse(points). One realization per "
+            f"step is what guarantees every consumer applies the same map."
+        )
+
+    def inverse(self, *args, **kwargs):
+        raise TypeError(
+            f"{type(self).__name__}.inverse is applied through a realization: "
+            f"flow.realize(code).inverse(points)."
+        )
+
+    @abc.abstractmethod
+    def _integrate(self, q0: Tensor, code: Optional[Tensor]) -> Trajectory:
+        """Forward trajectory from q0 [B, N, D]; FlowRealization's entry point."""
+
+    @abc.abstractmethod
+    def _integrate_inverse(self, qT: Tensor, code: Optional[Tensor]) -> Trajectory:
+        """Inverse trajectory from qT [B, N, D]; FlowRealization's entry point."""
+
+
+class NeuralODEFlow(Flow):
     """Deformation flow: field + two integrators (forward and inverse).
 
     Integrates a velocity field to produce a trajectory. Supports both forward
@@ -38,7 +82,7 @@ class NeuralODEFlow(nn.Module):
         self.inv = inverse
         self.num_steps = num_steps
 
-    def forward(self, q0: Tensor, code: Optional[Tensor] = None) -> Trajectory:
+    def _integrate(self, q0: Tensor, code: Optional[Tensor] = None) -> Trajectory:
         """Integrate forward: initial → deformed.
 
         Args:
@@ -50,7 +94,7 @@ class NeuralODEFlow(nn.Module):
         """
         return self.direct.integrate(q0, self.field, code, self.num_steps)
 
-    def inverse(self, qT: Tensor, code: Optional[Tensor] = None) -> Trajectory:
+    def _integrate_inverse(self, qT: Tensor, code: Optional[Tensor] = None) -> Trajectory:
         """Integrate backward: deformed → initial.
 
         Args:
@@ -63,12 +107,12 @@ class NeuralODEFlow(nn.Module):
         return self.inv.integrate(qT, self.field, code, self.num_steps)
 
 
-class IdentityFlowWrapper(nn.Module):
+class IdentityFlowWrapper(Flow):
     """Wraps a flow but returns identity transformation (no deformation).
 
     Interface matches NeuralODEFlow exactly:
-      - forward(points, code) -> Trajectory (with .end = points unchanged)
-      - inverse(points, code) -> Trajectory (identity is self-inverse)
+      - realize(code)(points) -> Trajectory (with .end = points unchanged)
+      - realize(code).inverse(points) -> Trajectory (identity is self-inverse)
       - field, parameters, state_dict(), load_state_dict()
 
     Kinetic energy is always 0 (identity has no cost).
@@ -92,7 +136,7 @@ class IdentityFlowWrapper(nn.Module):
         self.field = wrapped_flow.field  # Expose field for callbacks/logging
         self.num_steps = wrapped_flow.num_steps
 
-    def forward(self, q0: Tensor, code: Optional[Tensor] = None) -> Trajectory:
+    def _integrate(self, q0: Tensor, code: Optional[Tensor] = None) -> Trajectory:
         """Return identity trajectory (q0 unchanged).
 
         Args:
@@ -120,7 +164,7 @@ class IdentityFlowWrapper(nn.Module):
 
         return Trajectory(points=points, velocities=velocities, dt=dt)
 
-    def inverse(self, qT: Tensor, code: Optional[Tensor] = None) -> Trajectory:
+    def _integrate_inverse(self, qT: Tensor, code: Optional[Tensor] = None) -> Trajectory:
         """Return identity trajectory (qT unchanged).
 
         Identity is self-inverse: forward and backward are the same.

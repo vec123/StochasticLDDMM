@@ -130,11 +130,11 @@ class TrajectoryExporter(Callback):
                 export_trajectory(traj_slice, shape_faces, transform, fwd_dir)
             print(f"[TrajectoryExporter] Successfully exported {len(shape_indices)} forward trajectories")
 
-            # Export full forward trajectory if save_full is enabled
+            # Export full forward trajectory if save_full is enabled. The stepper
+            # records it from the step's own realization, before the update.
             stepper = ctx.stepper
-            mapping_error = stepper.mapping_error if hasattr(stepper, "mapping_error") else None
-            if mapping_error is not None and hasattr(mapping_error, "last_fwd_traj_full") and mapping_error.last_fwd_traj_full is not None:
-                traj_full = mapping_error.last_fwd_traj_full
+            traj_full = getattr(stepper, "last_fwd_traj_full", None)
+            if traj_full is not None:
                 for shape_idx in shape_indices:
                     # Slice full trajectory to single shape: [K+1, 1, N, 3]
                     traj_full_slice = type(traj_full)(
@@ -194,8 +194,8 @@ class TrajectoryExporter(Callback):
                 print(f"[TrajectoryExporter] Successfully exported {len(shape_indices)} backward trajectories")
 
                 # Export full backward trajectory if save_full is enabled
-                if mapping_error is not None and hasattr(mapping_error, "last_bwd_traj_full") and mapping_error.last_bwd_traj_full is not None:
-                    bwd_traj_full = mapping_error.last_bwd_traj_full
+                bwd_traj_full = getattr(stepper, "last_bwd_traj_full", None)
+                if bwd_traj_full is not None:
                     for shape_idx in shape_indices:
                         # Slice full backward trajectory: [K+1, 1, N, 3]
                         bwd_traj_full_slice = type(bwd_traj_full)(
@@ -1387,7 +1387,7 @@ class PoseShapeExporter(Callback):
         would be applying it a second time. Under a frozen flow the two orders
         coincide, so that case is still exported.
         """
-        traj_full = getattr(mapping_error, "last_fwd_traj_full", None)
+        traj_full = getattr(stepper, "last_fwd_traj_full", None)
         frozen = isinstance(getattr(stepper, "flow", None), IdentityFlowWrapper)
 
         if getattr(mapping_error, "pose_application", "post") == "pre" and not frozen:

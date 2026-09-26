@@ -29,10 +29,13 @@ class LossContext:
     fed to the flow, AFTER subsampling and the cohort broadcast. Any term that
     instead re-derived its own subset would lose index correspondence with
     ``fwd_traj`` -- silently, since the shapes would still line up.
+
+    ``phi`` is the step's deformation. A term that deforms points of its own
+    applies ``ctx.phi``, never the flow with a code of its choosing, so it deforms
+    them by the same map the data term saw.
     """
 
-    flow: Any = None                                   # NeuralODEFlow | IdentityFlowWrapper
-    code: Optional[Tensor] = None                      # [B, n_z] or None
+    phi: Any = None                                    # FlowRealization of this step
     template_points: Optional[Tensor] = None           # [B, N, 3] exactly as flowed
     sample_points: Optional[Tensor] = None             # [B, M, 3] exactly as compared against
     fwd_traj: Any = None                               # Trajectory
@@ -46,9 +49,14 @@ class LossContext:
     sample: Any = None                                 # augmented batch
 
     @property
+    def code(self) -> Optional[Tensor]:
+        """[B, n_z] code the step was flowed with, or None."""
+        return None if self.phi is None else self.phi.code
+
+    @property
     def field(self):
         """The velocity field, through whichever flow wrapper is in play."""
-        return None if self.flow is None else self.flow.field
+        return None if self.phi is None else self.phi.field
 
 
 def apply_pose(points: Tensor, rotation: Optional[Tensor],
@@ -345,22 +353,22 @@ class EquivariantDeformationLoss(nn.Module):
         if rotation is None and translation is None:
             return None
 
-        code = ctx.code
+        phi = ctx.phi
         if self.field_only:
             rotation = None if rotation is None else rotation.detach()
             translation = None if translation is None else translation.detach()
-            code = None if code is None else code.detach()
+            phi = phi.detached()
             # ctx.fwd_traj was built with the LIVE code, so reusing it would leak
             # gradient into the encoder. Recompute against the detached code: same
             # numbers, but a graph that stops at the field.
-            deformed = ctx.flow(ctx.template_points, code).end
+            deformed = phi(ctx.template_points).end
         else:
             deformed = ctx.fwd_traj.end
 
         # Flow the POSED template. Same tensor the forward trajectory started from,
         # so lhs[i] and rhs[i] describe the same vertex.
         posed_template = apply_pose(ctx.template_points, rotation, translation)
-        lhs = ctx.flow(posed_template, code).end              # φ(g·T)
+        lhs = phi(posed_template).end                         # φ(g·T)
 
         rhs = apply_pose(deformed, rotation, translation)     # g·φ(T)
 
@@ -423,14 +431,11 @@ class LandmarkGuidanceLoss(nn.Module):
             Scalar tensor, or None when there is no flow to deform the
             landmarks with.
         """
-        if ctx.flow is None:
+        if ctx.phi is None:
             return None
 
-        points = self.template_points
-        if ctx.code is not None and ctx.code.shape[0] > 1:
-            points = points.expand(ctx.code.shape[0], -1, -1)
-
-        deformed = ctx.flow(points, ctx.code).end                    # [B, L, 3]
+        # The step's own map, broadcast across its batch by the realization.
+        deformed = ctx.phi(self.template_points).end                 # [B, L, 3]
         target = self.target_points.expand_as(deformed)
         precision = self.target_precision.expand_as(deformed)
         return (precision * (deformed - target).pow(2)).sum(-1).mean()

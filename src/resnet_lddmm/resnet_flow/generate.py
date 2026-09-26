@@ -67,5 +67,4 @@ def synthesize(flow, code, template_points):
         code = code.unsqueeze(0)
 
     # Compute inverse trajectory: φ⁻¹(template)
-    trajectory = flow.inverse(template_points, code)
-    return trajectory
+    return flow.realize(code).inverse(template_points)

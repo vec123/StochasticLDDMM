@@ -1,6 +1,7 @@
 # Stochastic ResNet-LDDMM: architecture and implementation plan
 
-Status: plan, 2026-09-26.
+Status: Phase 1 done on branch `phase1-realization` (2026-09-26). Phase 0: git and
+golden regression tests done; the `jacobian_determinants` fix is still open.
 Scope: add Eulerian (Kunita / Holm) noise to the existing neural-network flow.
 Out of scope: momentum (q, p) dynamics and stochastic EPDiff shooting. The drift stays
 the existing `VelocityField` network, one ResNet block per time step.
@@ -210,8 +211,8 @@ not a control, and finite-differenced positions would blow up like 1/dt.
 
 | Site | Now | After |
 |---|---|---|
-| [mapping_error.py:316](../src/resnet_lddmm/resnet_flow/losses/mapping_error.py#L316), [:332](../src/resnet_lddmm/resnet_flow/losses/mapping_error.py#L332) (unidirectional + `save_full`) | `flow(template_points, code)` | `phi(template_points)`; the `save_full` recompute moves to the exporter (see below) |
-| [mapping_error.py:572-573](../src/resnet_lddmm/resnet_flow/losses/mapping_error.py#L572), [:587-588](../src/resnet_lddmm/resnet_flow/losses/mapping_error.py#L587) (bidirectional) | `flow(...)`, `flow.inverse(...)` | `phi(...)`, `phi.inverse(...)`; the `save_full` pair moves to the exporter |
+| [mapping_error.py:316](../src/resnet_lddmm/resnet_flow/losses/mapping_error.py#L316), [:332](../src/resnet_lddmm/resnet_flow/losses/mapping_error.py#L332) (unidirectional + `save_full`) | `flow(template_points, code)` | `phi(template_points)`; the `save_full` recompute moves to the stepper (see below) |
+| [mapping_error.py:572-573](../src/resnet_lddmm/resnet_flow/losses/mapping_error.py#L572), [:587-588](../src/resnet_lddmm/resnet_flow/losses/mapping_error.py#L587) (bidirectional) | `flow(...)`, `flow.inverse(...)` | `phi(...)`, `phi.inverse(...)`; the `save_full` pair moves to the stepper |
 | [terms.py:433](../src/resnet_lddmm/resnet_flow/losses/terms.py#L433) landmark | `ctx.flow(points, ctx.code)` | `ctx.phi(points)` |
 | [terms.py:356](../src/resnet_lddmm/resnet_flow/losses/terms.py#L356), [:363](../src/resnet_lddmm/resnet_flow/losses/terms.py#L363) equivariance | `ctx.flow(..., code)` | `ctx.phi.detached()` when `field_only`; `.drift_only()` from Phase 4 |
 | [pair.py:109](../src/resnet_lddmm/resnet_flow/registration/pair.py#L109), [cohort.py:105](../src/resnet_lddmm/resnet_flow/registration/cohort.py#L105) isometry | `iso_loss(traj, flow.field, code)` | `iso_loss(traj, phi)` |
@@ -244,7 +245,7 @@ misplaced responsibility** and should disappear rather than migrate:
 | Sites | Problem | Action |
 |---|---|---|
 | `cohort.infer` (4 calls) | No caller anywhere. Its inline loss has already diverged from training: unweighted data term, `mean(z²)` instead of `code_source.penalty()`, no subsampling, no configured terms. | Delete. If needed later, rebuild on the stepper's own value computation with a code override. |
-| `save_full` recomputes in both mapping errors (3 calls) | An export concern inside a loss object; read only by `TrajectoryExporter` ([callbacks.py:136](../src/resnet_lddmm/resnet_flow/callbacks.py#L136), [:197](../src/resnet_lddmm/resnet_flow/callbacks.py#L197), [:1390](../src/resnet_lddmm/resnet_flow/callbacks.py#L1390)) | The stepper exposes `last_phi`; the exporter applies it to the full template itself. |
+| `save_full` recomputes in both mapping errors (3 calls) | An export concern inside a loss object; read only by `TrajectoryExporter` ([callbacks.py:136](../src/resnet_lddmm/resnet_flow/callbacks.py#L136), [:197](../src/resnet_lddmm/resnet_flow/callbacks.py#L197), [:1390](../src/resnet_lddmm/resnet_flow/callbacks.py#L1390)) | The stepper records them from the step's own `phi`, under `no_grad`, before the optimizer update ([full_resolution.py](../src/resnet_lddmm/resnet_flow/registration/full_resolution.py)); exporters read `stepper.last_fwd_traj_full` / `last_bwd_traj_full`. Recomputing in a callback would use post-update weights and silently change what is exported. |
 | `client._integrate` (2 calls) | Separate unchunked and chunked branches | One loop over chunks with one `phi` (a single chunk when unchunked). |
 
 After this, about 8 genuine consumers remain, each applying the *same* map to a
@@ -283,8 +284,9 @@ Every phase has an exit criterion. Phases 1 and 3 must leave deterministic resul
    realisation.
 3. Remove, rather than migrate, the sites in §4 "Is the call-site count itself a flaw?":
    - delete the unused `cohort.infer`;
-   - move full-resolution export out of the mapping errors into `TrajectoryExporter`,
-     via `stepper.last_phi`;
+   - move the full-resolution recompute out of the mapping errors into the stepper
+     (`registration/full_resolution.py`, under `no_grad`); exporters read it from the
+     stepper, which also exposes `last_phi`;
    - collapse `client._integrate` into one chunk loop.
 4. Migrate the remaining call sites in §4. `LossContext` carries `phi`; `IsometryLoss`
    reads `phi.field` and `phi.code`. The 6 copies of the batch broadcast go into `phi`.
@@ -332,7 +334,9 @@ Tests:
 Tests:
 
 - `NoNoise` gives bit-identical goldens, and so does `KernelGridNoise` with a zero path.
-- **Subsample consistency:** `phi(X)[:, idx] == phi(X[:, idx])` exactly (non-contextual fields).
+- **Subsample consistency:** `phi(X)[:, idx] ≈ phi(X[:, idx])` up to float round-off
+  (non-contextual fields). It is not bitwise: BLAS picks kernels by matrix size, which
+  shows up as ~3e-8 in float32 even for the deterministic flow today.
 - **Chunk invariance** in apply.
 - **Inverse residual:** forward→inverse residual as a function of S and R.
 - **Strong convergence:** refine R against a fine reference built from the same
