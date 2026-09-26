@@ -118,17 +118,15 @@ def _check_procrustes_conditioning(singular_values: Tensor) -> None:
     rather than being left to surface as a mystery NaN later.
 
     Args:
-        singular_values: [B, 3] descending singular values of the cross-covariance
+        singular_values: [B, D] descending singular values of the cross-covariance
     """
     global _procrustes_warnings
     if _procrustes_warnings >= _PROCRUSTES_WARN_LIMIT:
         return
 
     scale = singular_values[..., 0].clamp_min(1e-12)
-    gaps = torch.stack([
-        (singular_values[..., 0] - singular_values[..., 1]) / scale,
-        (singular_values[..., 1] - singular_values[..., 2]) / scale,
-    ], dim=-1)                                            # [B, 2] relative gaps
+    # Consecutive gaps s_i - s_{i+1}, relative to the largest: [B, D-1]
+    gaps = (singular_values[..., :-1] - singular_values[..., 1:]) / scale.unsqueeze(-1)
     worst, index = gaps.min().detach(), gaps.min(dim=-1).values.argmin()
 
     if worst < _PROCRUSTES_GAP_FLOOR:
@@ -146,7 +144,7 @@ def _check_procrustes_conditioning(singular_values: Tensor) -> None:
 
 
 def procrustes_rotation(X: Tensor, Y: Tensor) -> Tensor:
-    """Optimal rotation R minimising ``||X @ R - Y||`` over SO(3), in closed form.
+    """Optimal rotation R minimising ``||X @ R - Y||`` over SO(D), in closed form.
 
     Orthogonal Procrustes / Kabsch, in the RIGHT-multiplication convention used by
     :func:`apply_pose`. Both clouds are mean-centred first, so the answer is the
@@ -155,23 +153,23 @@ def procrustes_rotation(X: Tensor, Y: Tensor) -> Tensor:
     Requires X and Y to be in vertex correspondence, row for row.
 
     Args:
-        X: [B, N, 3] source cloud
-        Y: [B, N, 3] target cloud, corresponded row-for-row with X
+        X: [B, N, D] source cloud
+        Y: [B, N, D] target cloud, corresponded row-for-row with X
 
     Returns:
-        [B, 3, 3] proper rotations (det = +1; reflections excluded)
+        [B, D, D] proper rotations (det = +1; reflections excluded)
     """
     Xc = X - X.mean(dim=1, keepdim=True)
     Yc = Y - Y.mean(dim=1, keepdim=True)
-    H = Xc.transpose(1, 2) @ Yc                                   # [B, 3, 3]
+    H = Xc.transpose(1, 2) @ Yc                                   # [B, D, D]
     U, singular_values, Vh = torch.linalg.svd(H)
     _check_procrustes_conditioning(singular_values)
     V = Vh.transpose(1, 2)
     # det = -1 would be a reflection, not a rotation; flip the least-significant
-    # singular direction to stay inside SO(3).
+    # singular direction to stay inside SO(D).
     det = torch.det(U @ V.transpose(1, 2))
     ones = torch.ones_like(det)
-    D = torch.diag_embed(torch.stack([ones, ones, det], dim=-1))
+    D = torch.diag_embed(torch.stack([ones] * (H.shape[-1] - 1) + [det], dim=-1))
     rotation = U @ D @ V.transpose(1, 2)
     if rotation.requires_grad:
         rotation.register_hook(_raise_on_nonfinite_grad)
@@ -224,7 +222,7 @@ class FlowRotationPenalty(nn.Module):
             return None
 
         rotation = procrustes_rotation(ctx.template_points, ctx.fwd_traj.end)
-        identity = torch.eye(3, dtype=rotation.dtype, device=rotation.device)
+        identity = torch.eye(rotation.shape[-1], dtype=rotation.dtype, device=rotation.device)
         return (rotation - identity).pow(2).sum(dim=(-2, -1)).mean()
 
 

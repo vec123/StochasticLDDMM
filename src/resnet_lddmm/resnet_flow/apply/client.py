@@ -159,13 +159,13 @@ class DeformationClient:
         """Integrate the flow from a cloud in the NORMALISED frame.
 
         Args:
-            points: [N, 3] or [1, N, 3] normalised points
+            points: [N, D] or [1, N, D] normalised points
 
         Returns:
-            Trajectory with points [K+1, 1, N, 3], on the CPU
+            Trajectory with points [K+1, 1, N, D], on the CPU
 
         Raises:
-            ValueError: if points is not a single cloud of 3-vectors
+            ValueError: if points is not a single cloud of D-vectors
         """
         points = self._as_batch(points).to(self.device)
 
@@ -197,7 +197,7 @@ class DeformationClient:
         same frame because the frame is a property of the RUN, not of the cloud.
 
         Args:
-            shape: Shape with points [1, N, 3] in world coordinates
+            shape: Shape with points [1, N, D] in world coordinates
 
         Returns:
             Deformation, in the normalised frame, carrying the transform back
@@ -244,15 +244,15 @@ class DeformationClient:
         """
         return hasattr(self._field(), "set_template")
 
-    @staticmethod
-    def _as_batch(points: Tensor) -> Tensor:
-        """[N,3] or [1,N,3] -> [1,N,3]; anything else is an error, not a guess."""
-        if points.dim() == 2 and points.shape[-1] == 3:
+    def _as_batch(self, points: Tensor) -> Tensor:
+        """[N,D] or [1,N,D] -> [1,N,D], D the flow's; anything else is an error, not a guess."""
+        D = self.flow.spatial_dim
+        if points.dim() == 2 and points.shape[-1] == D:
             return points.unsqueeze(0)
-        if points.dim() == 3 and points.shape[0] == 1 and points.shape[-1] == 3:
+        if points.dim() == 3 and points.shape[0] == 1 and points.shape[-1] == D:
             return points
         raise ValueError(
-            f"expected one cloud of shape [N, 3] or [1, N, 3], got {tuple(points.shape)}"
+            f"expected one cloud of shape [N, {D}] or [1, N, {D}], got {tuple(points.shape)}"
         )
 
 

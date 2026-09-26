@@ -175,6 +175,39 @@ def _normalization_domain(cfg):
     return CENTERING_DOMAINS[getattr(cfg, "centering", "box")]
 
 
+def _spatial_dim(cfg):
+    """cfg.dim, the spatial dimension; getattr so a stub config still builds (3D)."""
+    return getattr(cfg, "dim", 3)
+
+
+# Everything that only exists in 3D, as (is it configured?, why it cannot be 2D).
+# Checked at build time so a 2D run fails on the config line, not on a shape error
+# deep inside a rotation or a tensor product.
+_THREE_D_ONLY = (
+    (lambda cfg: cfg.field.kind.startswith("equivariant"),
+     "field.kind={kind!r} is built on e3nn irreps, which are 3D vectors"),
+    (lambda cfg: cfg.code.kind == "encoder",
+     "code.kind='encoder' is an SO(3)-equivariant e3nn encoder"),
+    (lambda cfg: cfg.code.pose.kind != "none" or getattr(cfg, "use_encoder_pose", False),
+     "poses are SO(3)/SE(3) (code.pose / use_pose)"),
+    (lambda cfg: cfg.augmentation.kind != "none",
+     "augmentation.kind={aug!r} draws SO(3)/SE(3) elements"),
+    (lambda cfg: cfg.loss.landmark_weight > 0,
+     "landmark guidance reads Slicer fiducial CSVs (x, y, z) and 3D heatmap meshes"),
+)
+
+
+def _validate_dim(cfg):
+    """Reject 3D-only components in a run whose cfg.dim is not 3."""
+    dim = _spatial_dim(cfg)
+    if dim == 3:
+        return
+    for configured, why in _THREE_D_ONLY:
+        if configured(cfg):
+            reason = why.format(kind=cfg.field.kind, aug=cfg.augmentation.kind)
+            raise ValueError(f"dim={dim}: {reason}, so it is only available with dim=3.")
+
+
 def set_default_dtype(cfg):
     """cfg.dtype -> the process-wide default dtype.
 
@@ -196,14 +229,19 @@ def build_conditioning(cfg):
     """
     if cfg.code.kind == "none":
         return None
+    dim = _spatial_dim(cfg)
     if cfg.code.position_aware:
         return Registry.create(
             "conditioning", "position_aware",
             n_z=cfg.code.n_z,
             g=cfg.code.grid,
-            channels=cfg.code.grid_channels
+            channels=cfg.code.grid_channels,
+            spatial_dim=dim,
         )
-    # Broadcast-based conditioning (concat or FiLM)
+    # Broadcast-based conditioning (concat or FiLM). FiLM modulates the POSITION,
+    # so its output is one feature per spatial axis.
+    if cfg.code.conditioning_method == "film":
+        return Registry.create("conditioning", "film", n_z=cfg.code.n_z, output_dim=dim)
     return Registry.create("conditioning", cfg.code.conditioning_method, n_z=cfg.code.n_z)
 
 
@@ -221,7 +259,8 @@ def build_field(cfg, conditioning):
         return Registry.create(
             "field", "stationary",
             activation=cfg.field.activation,
-            conditioning=conditioning
+            conditioning=conditioning,
+            spatial_dim=_spatial_dim(cfg),
         )
     if cfg.field.kind == "equivariant_stationary":
         return Registry.create(
@@ -258,7 +297,8 @@ def build_field(cfg, conditioning):
         num_blocks=cfg.field.num_steps,
         width=cfg.field.width,
         activation=cfg.field.activation,
-        conditioning=conditioning
+        conditioning=conditioning,
+        spatial_dim=_spatial_dim(cfg),
     )
 
 
@@ -303,8 +343,9 @@ def load_pair(cfg):
     Returns:
         (source_norm, target_norm, transform)
     """
+    dim = _spatial_dim(cfg)
     normalized, transform = joint_normalize(
-        [load_shape(cfg.source), load_shape(cfg.target)],
+        [load_shape(cfg.source, dim=dim), load_shape(cfg.target, dim=dim)],
         domain=_normalization_domain(cfg),
     )
     return normalized[0], normalized[1], transform
@@ -530,6 +571,7 @@ def build(cfg: ExperimentCfg):
         (stepper, loader, transform) where stepper is PairRegistration or CohortRegistration
     """
     set_default_dtype(cfg)
+    _validate_dim(cfg)
 
     seed_everything(cfg.train.seed)
     os.makedirs(cfg.output_dir, exist_ok=True)
@@ -849,12 +891,14 @@ def _build_cohort(cfg, flow, data_term, composer, iso_loss, augmentation, use_en
     # Load all cohort shapes from directory
     cohort_paths = sorted(glob.glob(os.path.join(cfg.source, "*.obj"))) + \
                    sorted(glob.glob(os.path.join(cfg.source, "*.ply"))) + \
-                   sorted(glob.glob(os.path.join(cfg.source, "*.vtp")))
+                   sorted(glob.glob(os.path.join(cfg.source, "*.vtp"))) + \
+                   sorted(glob.glob(os.path.join(cfg.source, "*.npy")))
     if not cohort_paths:
-        raise ValueError(f"No shape files found in {cfg.source} (.obj, .ply, or .vtp)")
+        raise ValueError(f"No shape files found in {cfg.source} (.obj, .ply, .vtp or .npy)")
 
-    cohort_shapes = [load_shape(p) for p in cohort_paths]
-    target_shape = load_shape(cfg.target)
+    dim = _spatial_dim(cfg)
+    cohort_shapes = [load_shape(p, dim=dim) for p in cohort_paths]
+    target_shape = load_shape(cfg.target, dim=dim)
 
     # Normalize cohort + template together
     normalized, transform = joint_normalize(cohort_shapes + [target_shape],

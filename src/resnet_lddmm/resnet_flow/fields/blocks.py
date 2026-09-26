@@ -10,11 +10,18 @@ class VelocityBlock(nn.Module):
     Residual block: f(x) = W3·(W2·act(W1·x + b1) + b2).
     """
 
-    def __init__(self, in_dim: int, width: int, activation: str = "relu"):
+    def __init__(self, in_dim: int, width: int, activation: str = "relu", out_dim: int = 3):
+        """
+        Args:
+            in_dim: input features (spatial dimension + conditioning features)
+            width: hidden width
+            activation: "relu" | "leaky_relu"
+            out_dim: velocity components, the spatial dimension D
+        """
         super().__init__()
         self.lift = nn.Linear(in_dim, width)  # W1, b1
         self.mix = nn.Linear(width, width)  # W2, b2
-        self.proj = nn.Linear(width, 3, bias=False)  # W3 — no bias
+        self.proj = nn.Linear(width, out_dim, bias=False)  # W3 — no bias
         self.act = {
             "relu": nn.ReLU(),
             "leaky_relu": nn.LeakyReLU(0.2),
@@ -23,7 +30,7 @@ class VelocityBlock(nn.Module):
         nn.init.zeros_(self.proj.weight)
 
     def forward(self, h: torch.Tensor) -> torch.Tensor:
-        """[B, N, in_dim] -> [B, N, 3]."""
+        """[B, N, in_dim] -> [B, N, out_dim]."""
         return self.proj(self.mix(self.act(self.lift(h))))
 
 

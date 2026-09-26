@@ -25,6 +25,8 @@ class EquivariantStationaryField(VelocityField):
     Equivariance guaranteed by construction: v'(Rx) = R @ v(x) for any SO(3) rotation R.
     """
 
+    spatial_dim = 3  # 1o irreps ARE vectors in R^3; there is no 2D version
+
     def __init__(
         self,
         in_irreps: str = "1x1o",
@@ -186,6 +188,8 @@ class EquivariantStationaryField(VelocityField):
 
 class EquivariantStationaryFieldSimple(VelocityField):
     """Simplified version: x → MLP → gating → v (minimal e3nn, for comparison)."""
+
+    spatial_dim = 3  # built on e3nn irreps, like EquivariantStationaryField
 
     def __init__(
         self,

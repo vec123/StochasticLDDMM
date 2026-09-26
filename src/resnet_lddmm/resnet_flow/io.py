@@ -1,6 +1,6 @@
 """I/O for shapes and trajectories (STEPS T13+, T32)."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Optional
 import os
 
@@ -28,7 +28,7 @@ class FrameTransform:
     When present, invert() applies: x * scale + center, then rotates and translates.
     """
 
-    center: torch.Tensor  # [3]
+    center: torch.Tensor  # [D] (a scalar 0 for the identity)
     scale: torch.Tensor  # scalar or [1]
     rotation: Optional[torch.Tensor] = None  # [3, 3] or [B, 3, 3] or None
     translation: Optional[torch.Tensor] = None  # [3] or [B, 3] or None
@@ -39,15 +39,15 @@ class FrameTransform:
 
         Exporters take a transform rather than a flag, so "write these points as
         they are" is spelled by passing this instead of by branching inside every
-        exporter.
+        exporter. The center is a scalar zero, so it applies in any dimension.
         """
-        return cls(center=torch.zeros(3), scale=torch.tensor(1.0))
+        return cls(center=torch.zeros(()), scale=torch.tensor(1.0))
 
     def apply(self, points):
         """Apply the transform: (points - center) / scale.
 
         Args:
-            points: [B, N, 3] or [N, 3]
+            points: [B, N, D] or [N, D]
 
         Returns:
             Transformed points in the same shape
@@ -58,7 +58,7 @@ class FrameTransform:
         """Invert the transform: points * scale + center, then apply pose if available.
 
         Args:
-            points: [N, 3] or [B, N, 3]
+            points: [N, D] or [B, N, D]
             rotation: [3, 3] or None (learned encoder pose)
             translation: [3] or None (learned encoder pose)
 
@@ -84,10 +84,10 @@ class Shape:
     """A shape with points, faces, and optional weights and normals.
 
     Attributes:
-        points: [1, N, 3] point cloud in normalized coordinates.
-        faces: [F, 3] triangular face indices.
+        points: [1, N, D] point cloud in normalized coordinates, D = 2 or 3.
+        faces: [F, 3] triangular face indices, or None for a bare cloud.
         weights: [1, N] per-point weights (e.g., area) or None (caller uses uniform).
-        normals: [1, N, 3] per-point normals or None (caller computes if needed).
+        normals: [1, N, D] per-point normals or None (caller computes if needed).
         point_fields: {name: numpy array} of every OTHER point array the file carried
             -- heatmaps, mode scores, labels -- or None. Passenger data: the model
             never reads it, it is kept so the exporters can put it back on the
@@ -96,34 +96,48 @@ class Shape:
             and uncast, so an int label array stays int.
     """
 
-    points: torch.Tensor  # [1, N, 3]
-    faces: torch.Tensor  # [F, 3]
+    points: torch.Tensor  # [1, N, D]
+    faces: Optional[torch.Tensor]  # [F, 3] or None
     weights: Optional[torch.Tensor] = None  # [1, N] or None
-    normals: Optional[torch.Tensor] = None  # [1, N, 3] or None
+    normals: Optional[torch.Tensor] = None  # [1, N, D] or None
     point_fields: Optional[dict] = None  # {name: [N] or [N, C] numpy} or None
 
 
-def load_shape(path):
-    """Load a shape from a VTP or OBJ file.
+def load_shape(path, dim=None):
+    """Load a shape from a VTP, OBJ or NPY file.
 
     Extracts points, faces, and optional point fields (area, normal).
     Missing fields return None (caller handles uniform fallback).
 
+    ``.npy`` holds a bare point array [N, D] (D = 2 or 3) -- e.g. a landmark
+    outline -- so it loads with no faces and no point fields.
+
     Args:
-        path: path to .vtp or .obj file
+        path: path to .vtp, .obj or .npy file
+        dim: the run's spatial dimension, or None to return the file's own. VTK
+            formats always store 3D points; with ``dim=2`` their z column is
+            dropped, but only if it is identically zero (a planar shape written
+            by this pipeline's own 2D export). Anything else that disagrees with
+            ``dim`` is an error rather than a silent projection.
 
     Returns:
-        Shape with points [1,N,3], faces [F,3], weights/normals or None
+        Shape with points [1,N,D], faces [F,3] or None, weights/normals or None
+
+    Raises:
+        ValueError: unsupported extension, a malformed .npy, or points whose
+            dimension cannot be brought to ``dim``
     """
     # Detect format by extension
     _, ext = os.path.splitext(path.lower())
 
+    if ext == ".npy":
+        return _as_dim(_load_npy(path), dim, path)
     if ext == ".vtp":
         poly = load_vtp(path)
     elif ext == ".obj":
         poly = load_obj(path)
     else:
-        raise ValueError(f"Unsupported format: {ext}. Supported: .vtp, .obj")
+        raise ValueError(f"Unsupported format: {ext}. Supported: .vtp, .obj, .npy")
 
     points_np, faces_np = extract_vtp_points_cells(poly)
     fields = extract_vtp_point_fields(poly, ["area", "normal"])
@@ -154,8 +168,35 @@ def load_shape(path):
     # would have lost arrays its input had.
     point_fields = extract_all_vtp_point_fields(poly) if ext == ".vtp" else {}
 
-    return Shape(points=points, faces=faces, weights=weights, normals=normals,
-                 point_fields=point_fields)
+    return _as_dim(Shape(points=points, faces=faces, weights=weights, normals=normals,
+                         point_fields=point_fields), dim, path)
+
+
+def _load_npy(path):
+    """A bare [N, D] point array as a Shape without faces or point data."""
+    array = np.load(path)
+    if array.ndim != 2 or array.shape[1] not in (2, 3):
+        raise ValueError(
+            f"{path}: expected a point array of shape [N, 2] or [N, 3], "
+            f"got {array.shape}"
+        )
+    points = torch.tensor(array, dtype=torch.get_default_dtype()).unsqueeze(0)
+    return Shape(points=points, faces=None, point_fields={})
+
+
+def _as_dim(shape, dim, path):
+    """``shape`` with D == ``dim``; see load_shape for the one conversion allowed."""
+    have = shape.points.shape[-1]
+    if dim is None or have == dim:
+        return shape
+    if dim == 2 and have == 3 and not shape.points[..., 2].any():
+        normals = None if shape.normals is None else shape.normals[..., :2]
+        return replace(shape, points=shape.points[..., :2].contiguous(), normals=normals)
+    raise ValueError(
+        f"{path} holds {have}D points but the run has dim={dim}. Only a 3D file "
+        f"whose z is identically zero converts to 2D; set `dim: {have}` to use "
+        f"this file as it is."
+    )
 
 
 def joint_normalize(shapes, domain=(0, 1)):
@@ -176,15 +217,20 @@ def joint_normalize(shapes, domain=(0, 1)):
     if not shapes:
         raise ValueError("shapes list cannot be empty")
 
-    # Collect all points: [B, N, 3] -> flatten to [total_points, 3]
-    all_points = torch.cat([s.points.reshape(-1, 3) for s in shapes], dim=0)
+    dims = sorted({s.points.shape[-1] for s in shapes})
+    if len(dims) != 1:
+        raise ValueError(f"shapes mix spatial dimensions {dims}; one frame needs one D")
+    D = dims[0]
+
+    # Collect all points: [B, N, D] -> flatten to [total_points, D]
+    all_points = torch.cat([s.points.reshape(-1, D) for s in shapes], dim=0)
 
     # Compute bbox
-    min_pt = all_points.min(dim=0).values  # [3]
-    max_pt = all_points.max(dim=0).values  # [3]
+    min_pt = all_points.min(dim=0).values  # [D]
+    max_pt = all_points.max(dim=0).values  # [D]
 
     # Bbox size
-    bbox_size = max_pt - min_pt  # [3]
+    bbox_size = max_pt - min_pt  # [D]
     # Use the max dimension for uniform scaling (fits tightest box into cube)
     scale = bbox_size.max()
 
@@ -272,12 +318,12 @@ def to_frame(points, transform, label="points"):
     path funnels through here instead of writing whatever the model produced.
 
     Args:
-        points: [N, 3] in the normalised frame
+        points: [N, D] in the normalised frame
         transform: FrameTransform; pass an identity one to stay in that frame
         label: name used in the warning
 
     Returns:
-        [N, 3] in the frame ``transform`` inverts into
+        [N, D] in the frame ``transform`` inverts into
     """
     points = transform.invert(points)
     bad = torch.isnan(points) | torch.isinf(points)
@@ -285,6 +331,19 @@ def to_frame(points, transform, label="points"):
         print(f"[WARNING] {label} points contain NaN/Inf, replacing with zeros")
         points = torch.where(bad, torch.tensor(0.0, device=points.device), points)
     return points
+
+
+def vtk_points(points):
+    """[N, D] -> [N, 3] for VTK, whose points and vectors are always 3D.
+
+    A 2D shape is written in the z = 0 plane (and load_shape with dim=2 reads it
+    back). 3D input is returned as is.
+    """
+    if points.shape[-1] == 3:
+        return points
+    if points.shape[-1] == 2:
+        return torch.cat([points, torch.zeros_like(points[..., :1])], dim=-1)
+    raise ValueError(f"cannot write {points.shape[-1]}D points to VTK")
 
 
 def export_shape(points, faces, transform, path, label="Shape", point_fields=None):
@@ -303,7 +362,7 @@ def export_shape(points, faces, transform, path, label="Shape", point_fields=Non
     is still the one they were measured on. See _fields_for.
 
     Args:
-        points: [N, 3] in the normalised frame
+        points: [N, D] in the normalised frame
         faces: [F, 3] triangle indices into the FULL shape, or None
         transform: FrameTransform, applied via invert()
         path: destination .vtp path
@@ -319,7 +378,7 @@ def export_shape(points, faces, transform, path, label="Shape", point_fields=Non
     if faces is not None and (len(faces) == 0 or int(faces.max()) >= points.shape[0]):
         faces = None
 
-    polydata = create_polydata(points, faces=faces)
+    polydata = create_polydata(vtk_points(points), faces=faces)
     if point_fields:
         add_point_fields(polydata, _fields_for(point_fields, points.shape[0], label))
 
@@ -380,8 +439,8 @@ def export_reference_shapes(template, sample, transform, out_dir):
     not this function, decides.
 
     Args:
-        template: Shape with points [1, N, 3], the canonical reference
-        sample: Shape with points [1, M, 3], the (augmented) target
+        template: Shape with points [1, N, D], the canonical reference
+        sample: Shape with points [1, M, D], the (augmented) target
         transform: FrameTransform, applied via invert()
         out_dir: directory to write template_points.vtp and sample_points.vtp into
     """
@@ -395,7 +454,7 @@ def export_reference_shapes(template, sample, transform, out_dir):
                  point_fields=getattr(template, "point_fields", None))
 
     sample_points = to_frame(sample.points[0, :, :], transform, "Sample")
-    save_vtp(create_polydata(sample_points, faces=None),
+    save_vtp(create_polydata(vtk_points(sample_points), faces=None),
              os.path.join(out_dir, "sample_points.vtp"), binary=True)
 
     print(f"[io.export_reference_shapes] Exported template "
@@ -416,7 +475,7 @@ def export_trajectory(traj, faces, transform, out_dir):
     carrying faces sometimes, the format is the same every time.
 
     Args:
-        traj: Trajectory object with points [K+1, B, N, 3] and velocities [K, B, N, 3]
+        traj: Trajectory object with points [K+1, B, N, D] and velocities [K, B, N, D]
         faces: accepted for call-site symmetry with the other exporters and
             deliberately unused; see above
         transform: FrameTransform used for normalization (inverted to denormalize)
@@ -434,10 +493,10 @@ def export_trajectory(traj, faces, transform, out_dir):
 
     for step in range(K_plus_1):
         # Extract points for this step, batch 0: [N, 3]
-        points_norm = traj.points[step, 0, :, :]  # [N, 3]
+        points_norm = traj.points[step, 0, :, :]  # [N, D]
 
         # Denormalize to world coordinates
-        points_world = transform.invert(points_norm)  # [N, 3]
+        points_world = transform.invert(points_norm)  # [N, D]
 
         # Validate points (NaN/Inf crash ParaView)
         if torch.isnan(points_world).any() or torch.isinf(points_world).any():
@@ -446,13 +505,13 @@ def export_trajectory(traj, faces, transform, out_dir):
                                        torch.tensor(0.0, device=points_world.device), points_world)
 
         # Create PolyData without faces (subsampled trajectories have invalid face indices)
-        polydata = create_polydata(points_world, faces=None)
+        polydata = create_polydata(vtk_points(points_world), faces=None)
 
         # Add velocity as point field (zero for step 0, actual velocity for steps 1..K)
         if step == 0:
-            velocity = torch.zeros(N, 3, dtype=traj.points.dtype)
+            velocity = torch.zeros_like(points_norm)
         else:
-            velocity = traj.velocities[step - 1, 0, :, :]  # [N, 3]
+            velocity = traj.velocities[step - 1, 0, :, :]  # [N, D]
 
         # Validate velocity
         if torch.isnan(velocity).any() or torch.isinf(velocity).any():
@@ -460,7 +519,7 @@ def export_trajectory(traj, faces, transform, out_dir):
             velocity = torch.where(torch.isnan(velocity) | torch.isinf(velocity),
                                   torch.tensor(0.0, device=velocity.device), velocity)
 
-        polydata = add_point_field(polydata, velocity, field_name="velocity")
+        polydata = add_point_field(polydata, vtk_points(velocity), field_name="velocity")
 
         # Save as step_XXXX.vtp
         filename = f"step_{step:04d}.vtp"

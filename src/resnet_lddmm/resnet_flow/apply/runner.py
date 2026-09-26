@@ -88,7 +88,7 @@ def run(apply_cfg: ApplyCfg):
         code=code, pose=pose, device=cfg.device, chunk_size=cfg.chunk_size,
     )
 
-    template = load_shape(cfg.template)
+    template = load_shape(cfg.template, dim=train_cfg.dim)
     print(f"[apply] {cfg.template}: {template.points.shape[1]} points "
           f"(training subsampled to {train_cfg.loss.resolve_subsample_count(template.points.shape[1]) or 'all'})")
 

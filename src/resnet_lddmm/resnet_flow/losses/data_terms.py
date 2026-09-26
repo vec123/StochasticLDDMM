@@ -785,8 +785,8 @@ class FieldWeightedP2PlaneData(FieldWeightedCDData):
         term1 = None
         if self.scores_source_to_target:
             d_point, idx = dist_sq.min(dim=2)                     # [B, N]
-            gather_idx = idx.unsqueeze(-1).expand(-1, -1, 3)      # [B, N, 3]
-            offset = pred - target.gather(1, gather_idx)          # [B, N, 3]
+            gather_idx = idx.unsqueeze(-1).expand(-1, -1, pred.shape[-1])  # [B, N, D]
+            offset = pred - target.gather(1, gather_idx)          # [B, N, D]
             d_plane = (offset * n.gather(1, gather_idx)).sum(-1).pow(2)
             d1 = self._robustify((1.0 - a) * d_point + a * d_plane)
             term1 = self._weighted_mean(d1, pred_w) / (2.0 * self.source_to_target_sigma ** 2)
@@ -794,8 +794,8 @@ class FieldWeightedP2PlaneData(FieldWeightedCDData):
         term2 = None
         if self.scores_target_to_source:
             d_point, idx = dist_sq.min(dim=1)                     # [B, M]
-            gather_idx = idx.unsqueeze(-1).expand(-1, -1, 3)      # [B, M, 3]
-            offset = pred.gather(1, gather_idx) - target          # [B, M, 3]
+            gather_idx = idx.unsqueeze(-1).expand(-1, -1, pred.shape[-1])  # [B, M, D]
+            offset = pred.gather(1, gather_idx) - target          # [B, M, D]
             d_plane = (offset * n).sum(-1).pow(2)                 # target's own normal
             d2 = self._robustify((1.0 - a) * d_point + a * d_plane)
             term2 = self._weighted_mean(d2, tgt_w) / (2.0 * self.target_to_source_sigma ** 2)
@@ -1180,13 +1180,13 @@ class IsometryLoss(FlowTerm):
         """Per-point isometry penalty for ONE Euler step.
 
         Args:
-            x: [B, M, 3] points
+            x: [B, M, D] points
             dt: integrator step size, so ``F = I + dt J`` is the step map's jacobian
         Returns:
             [B, M] loss values
         """
-        jac = self._jacobians(field_fn, x)                     # [B, M, 3, 3]
-        eye = torch.eye(3, device=x.device, dtype=x.dtype)
+        jac = self._jacobians(field_fn, x)                     # [B, M, D, D]
+        eye = torch.eye(x.shape[-1], device=x.device, dtype=x.dtype)
 
         # Every statistic below is invariant to transposing F, which is what lets
         # ``_jacobians`` return the transposed layout it finds convenient:
@@ -1211,33 +1211,33 @@ class IsometryLoss(FlowTerm):
     def _jacobians(field_fn, x: Tensor) -> Tensor:
         """Finite-difference Jacobians of the velocity field at every point.
 
-        Forward differences: 4 field evaluations per point (one base, three
+        Forward differences: D+1 field evaluations per point (one base, D
         perturbed), issued as a SINGLE batched call. At these point counts the
-        field is launch-bound rather than FLOP-bound -- the [B, M, 3] base call
-        costs about as much as the [B, 3M, 3] perturbed one -- so fusing the two
-        into [B, 4M, 3] is worth close to a factor of 2 on the whole term.
+        field is launch-bound rather than FLOP-bound -- the [B, M, D] base call
+        costs about as much as the [B, DM, D] perturbed one -- so fusing the two
+        into [B, (D+1)M, D] is worth close to a factor of 2 on the whole term.
 
         The step is sqrt(machine eps), the textbook optimum for a forward
         difference -- ~1.5e-8 in float64, ~3.4e-4 in float32 -- which assumes
         points of order 1, as the normalized frame gives.
 
         Args:
-            x: [B, M, 3] points, the batch dim being the SHAPE index
+            x: [B, M, D] points, the batch dim being the SHAPE index
         Returns:
-            [B, M, 3, 3] jacobians. Rows hold the jacobian COLUMNS (dv/dx_j), i.e.
+            [B, M, D, D] jacobians. Rows hold the jacobian COLUMNS (dv/dx_j), i.e.
             the block is J^T; every statistic taken from it is transpose-invariant
             (see _step_penalty), so the layout does not matter.
         """
         eps = torch.finfo(x.dtype).eps ** 0.5
-        B, M, _ = x.shape
+        B, M, D = x.shape
 
-        eye = torch.eye(3, device=x.device, dtype=x.dtype)     # [3, 3]
-        # [B, M, 4, 3]: the base point followed by its three perturbations.
+        eye = torch.eye(D, device=x.device, dtype=x.dtype)     # [D, D]
+        # [B, M, D+1, D]: the base point followed by its D perturbations.
         stacked = torch.cat([x.unsqueeze(-2), x.unsqueeze(-2) + eps * eye], dim=-2)
 
-        # Flattened to [B, 4M, 3], NOT [B*4M, 3]: the leading dim has to stay the
-        # shape index or a conditioned field broadcasts the wrong code.
-        v = field_fn(stacked.reshape(B, 4 * M, 3)).reshape(B, M, 4, 3)
+        # Flattened to [B, (D+1)M, D], NOT [B*(D+1)M, D]: the leading dim has to stay
+        # the shape index or a conditioned field broadcasts the wrong code.
+        v = field_fn(stacked.reshape(B, (D + 1) * M, D)).reshape(B, M, D + 1, D)
         return (v[..., 1:, :] - v[..., :1, :]) / eps
 
 

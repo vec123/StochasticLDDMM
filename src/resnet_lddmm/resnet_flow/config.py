@@ -35,6 +35,18 @@ CENTERING_DOMAINS = {"box": (0.0, 1.0), "origin": (-0.5, 0.5)}
 #              digits in, ~5 left in the quantity actually used.
 DTYPES = ("float32", "float64")
 
+# Spatial dimension of the shapes, and therefore of the flow: points, velocities and
+# the fields' input/output all live in R^dim. Named here because the flow is built
+# from the config BEFORE any shape is loaded (and apply rebuilds it the same way),
+# so the architecture cannot be inferred from the data.
+#
+#   3  the default: surfaces and point clouds in space.
+#   2  planar shapes, e.g. landmark outlines stored as .npy [N, 2]. The pieces that
+#      are genuinely 3D -- SO(3)/SE(3) poses and augmentation, the e3nn field and
+#      encoder, Slicer landmark CSVs -- are rejected at build time rather than left
+#      to fail on a shape mismatch.
+DIMS = (2, 3)
+
 
 @dataclass
 class FieldCfg:
@@ -420,6 +432,7 @@ class ExperimentCfg:
     init: Optional[InitCfg] = dataclass_field(default=None)
     centering: str = "box"                  # box | origin — see CENTERING_DOMAINS
     dtype: str = "float32"                  # float32 | float64 — see DTYPES
+    dim: int = 3                            # 2 | 3 — spatial dimension, see DIMS
     # Apply the code source's learned pose to the flow output (unidirectional only).
     # Named `use_pose` in configs; `use_encoder_pose` is the original spelling and
     # stays valid, because the pose does not have to come from an encoder -- the
@@ -441,7 +454,7 @@ class ExperimentCfg:
         """
         reject_unknown_keys(d, {
             "source", "target", "output_dir", "landmarks", "field", "code", "loss",
-            "augmentation", "train", "init", "centering", "dtype", "use_pose",
+            "augmentation", "train", "init", "centering", "dtype", "dim", "use_pose",
             "use_encoder_pose", "freeze_flow_at_identity", "pose_application",
         })
 
@@ -477,6 +490,12 @@ class ExperimentCfg:
                 f"unknown dtype {dtype!r}; expected one of {list(DTYPES)}"
             )
 
+        dim = d.get("dim", 3)
+        if dim not in DIMS:
+            raise ValueError(
+                f"unsupported dim {dim!r}; expected one of {list(DIMS)}"
+            )
+
         pose_application = d.get("pose_application", "post")
         if pose_application not in ("post", "pre"):
             raise ValueError(
@@ -500,6 +519,7 @@ class ExperimentCfg:
             init=init_cfg,
             centering=centering,
             dtype=dtype,
+            dim=dim,
             use_encoder_pose=use_pose,
             freeze_flow_at_identity=d.get("freeze_flow_at_identity", False),
             pose_application=pose_application,

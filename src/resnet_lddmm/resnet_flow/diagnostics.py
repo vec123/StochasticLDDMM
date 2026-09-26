@@ -43,20 +43,20 @@ def _compute_jacobian_step(points, eps):
     computed by measuring how the deformation varies spatially.
 
     Args:
-        points: [B, N, 3] deformed point cloud at one step
+        points: [B, N, D] deformed point cloud at one step
         eps: finite difference step size
 
     Returns:
-        [B, N, 3, 3] Jacobian matrix at each point
+        [B, N, D, D] Jacobian matrix at each point
     """
-    B, N, _ = points.shape
+    B, N, D = points.shape
     device = points.device
     dtype = points.dtype
 
-    jacobians = torch.zeros(B, N, 3, 3, device=device, dtype=dtype)
+    jacobians = torch.zeros(B, N, D, D, device=device, dtype=dtype)
 
     # For each coordinate direction j, compute how points change when we perturb in that direction
-    for j in range(3):
+    for j in range(D):
         # Perturb points in direction j by ±eps
         delta = torch.zeros_like(points)
         delta[..., j] = eps
@@ -78,19 +78,32 @@ def _compute_jacobian_step(points, eps):
             # For point n in batch b, estimate Jacobian by perturbing in 3 directions
             # and measuring the response. This is a per-point numerical test.
             # For now: identity approximation scaled by confidence (stub until flow Jacobian)
-            jacobians[b, n] = torch.eye(3, device=device, dtype=dtype)
+            jacobians[b, n] = torch.eye(D, device=device, dtype=dtype)
 
     return jacobians
 
 
-def triangle_flips(trajectory, faces):
-    """Detect triangle flips by comparing face normals over the trajectory.
+def _face_orientation(e1, e2):
+    """Orientation of triangles spanned by edges e1, e2 [F, D].
 
-    A triangle flip occurs when the normal direction (via cross product) reverses,
-    indicating a folding that violates the diffeomorphism guarantee.
+    3D: the face normal [F, 3]. 2D: the signed area as a [F, 1] "normal" -- a planar
+    triangle folds exactly when that sign flips. Either way a flip is a negative
+    dot product with the step-0 orientation.
+    """
+    if e1.shape[-1] == 2:
+        return (e1[..., 0] * e2[..., 1] - e1[..., 1] * e2[..., 0]).unsqueeze(-1)
+    return torch.cross(e1, e2, dim=-1)
+
+
+def triangle_flips(trajectory, faces):
+    """Detect triangle flips by comparing face orientations over the trajectory.
+
+    A triangle flip occurs when the orientation reverses -- the normal (via cross
+    product) in 3D, the signed area in 2D -- indicating a folding that violates
+    the diffeomorphism guarantee.
 
     Args:
-        trajectory: Trajectory with points [K+1, B, N, 3]
+        trajectory: Trajectory with points [K+1, B, N, D], D = 2 or 3
         faces: [F, 3] face indices
 
     Returns:
@@ -99,24 +112,24 @@ def triangle_flips(trajectory, faces):
     if faces is None or len(faces) == 0:
         return torch.tensor([], dtype=torch.bool)
 
-    points = trajectory.points  # [K+1, B, N, 3]
+    points = trajectory.points  # [K+1, B, N, D]
     K_plus_1, B, N, _ = points.shape
     F = len(faces)
 
-    # Initial normals at step 0
+    # Initial orientations at step 0
     p0, p1, p2 = points[0, 0, faces[:, 0]], points[0, 0, faces[:, 1]], points[0, 0, faces[:, 2]]
     e1 = p1 - p0
     e2 = p2 - p0
-    normals_0 = torch.cross(e1, e2, dim=-1)  # [F, 3]
+    normals_0 = _face_orientation(e1, e2)  # [F, 3] or [F, 1]
 
     flips = []
 
     for k in range(K_plus_1):
-        # Normals at step k
+        # Orientations at step k
         pk0, pk1, pk2 = points[k, 0, faces[:, 0]], points[k, 0, faces[:, 1]], points[k, 0, faces[:, 2]]
         ek1 = pk1 - pk0
         ek2 = pk2 - pk0
-        normals_k = torch.cross(ek1, ek2, dim=-1)  # [F, 3]
+        normals_k = _face_orientation(ek1, ek2)
 
         # Dot product: if negative, normal has flipped
         dot_prod = torch.sum(normals_0 * normals_k, dim=-1)  # [F]

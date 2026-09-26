@@ -21,6 +21,11 @@ class Flow(nn.Module, abc.ABC):
     FlowRealization.
     """
 
+    @property
+    def spatial_dim(self) -> int:
+        """D: the flow deforms points in R^D."""
+        return self.field.spatial_dim
+
     def realize(self, code: Optional[Tensor] = None) -> FlowRealization:
         """Bind this flow to a code: the map one training step applies everywhere.
 

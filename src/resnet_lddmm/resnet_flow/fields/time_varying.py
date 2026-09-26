@@ -20,12 +20,23 @@ class TimeVaryingField(VelocityField):
         width: int = 512,
         activation: str = "relu",
         conditioning: Optional[Conditioning] = None,
+        spatial_dim: int = 3,
     ):
+        """
+        Args:
+            num_blocks: K, one block per Euler step
+            width: block width
+            activation: "relu" | "leaky_relu"
+            conditioning: optional conditioning module (default: NoConditioning)
+            spatial_dim: D, the dimension of positions and velocities
+        """
         super().__init__()
+        self.spatial_dim = spatial_dim
         self.conditioning = conditioning or NoConditioning()
-        in_dim = 3 + self.conditioning.dim
+        in_dim = spatial_dim + self.conditioning.dim
         self.blocks = nn.ModuleList(
-            VelocityBlock(in_dim, width, activation) for _ in range(num_blocks)
+            VelocityBlock(in_dim, width, activation, out_dim=spatial_dim)
+            for _ in range(num_blocks)
         )
 
     def forward(
@@ -34,12 +45,12 @@ class TimeVaryingField(VelocityField):
         """Compute velocity using the block for the given step.
 
         Args:
-            x: [B, N, 3] point positions
+            x: [B, N, D] point positions
             step: which block to use (must be provided for TimeVaryingField)
             code: [B, N_z] per-shape code (ignored by NoConditioning)
 
         Returns:
-            [B, N, 3] velocity
+            [B, N, D] velocity
         """
         # Get per-point conditioning features (None under NoConditioning)
         zbar = self.conditioning(x, code)
@@ -63,6 +74,7 @@ class StationaryField(VelocityField):
         fourier_n_e: int = 3,
         activation: str = "leaky_relu",
         conditioning: Optional[Conditioning] = None,
+        spatial_dim: int = 3,
     ):
         """Initialize stationary field with FA-NN → Fourier → DF-NN pipeline.
 
@@ -72,20 +84,22 @@ class StationaryField(VelocityField):
             fourier_n_e: Fourier encoding parameter (n_e)
             activation: activation function ("relu" | "leaky_relu")
             conditioning: optional conditioning module (default: NoConditioning)
+            spatial_dim: D, the dimension of positions and velocities
         """
         super().__init__()
+        self.spatial_dim = spatial_dim
         self.conditioning = conditioning or NoConditioning()
         c = self.conditioning.dim
 
-        # FA-NN: [3 + c] -> ... -> fa[-1]
-        self.fa = mlp([3 + c, *fa], act=activation)
+        # FA-NN: [D + c] -> ... -> fa[-1]
+        self.fa = mlp([spatial_dim + c, *fa], act=activation)
 
         # Fourier features on FA output
         self.fourier = FourierFeatures(fourier_n_e)
         fpe_dim = (2 * fourier_n_e + 1) * fa[-1]
 
-        # DF-NN: [fpe_dim + c] -> ... -> 3
-        self.df = mlp([fpe_dim + c, *df, 3], act=activation, final_bias=False)
+        # DF-NN: [fpe_dim + c] -> ... -> D
+        self.df = mlp([fpe_dim + c, *df, spatial_dim], act=activation, final_bias=False)
 
         # Identity at init: zero-init the final layer
         nn.init.zeros_(last_linear(self.df).weight)
@@ -96,12 +110,12 @@ class StationaryField(VelocityField):
         """Compute velocity via FA-NN → Fourier → DF-NN pipeline.
 
         Args:
-            x: [B, N, 3] point positions
+            x: [B, N, D] point positions
             step: ignored (stationary field uses same velocity at all times)
             code: [B, N_z] per-shape code (ignored by NoConditioning)
 
         Returns:
-            [B, N, 3] velocity
+            [B, N, D] velocity
         """
         # Get per-point conditioning features (None under NoConditioning)
         zbar = self.conditioning(x, code)

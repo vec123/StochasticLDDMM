@@ -1,7 +1,8 @@
 # Stochastic ResNet-LDDMM: architecture and implementation plan
 
-Status: Phase 1 done on branch `phase1-realization` (2026-09-26). Phase 0: git and
-golden regression tests done; the `jacobian_determinants` fix is still open.
+Status (2026-09-26, branch `phase1-realization`): Phase 1 done; Phase 6 done (the
+flow is dimension-agnostic, see below). Phase 0: git and golden regression tests done;
+the `jacobian_determinants` fix is still open.
 Scope: add Eulerian (Kunita / Holm) noise to the existing neural-network flow.
 Out of scope: momentum (q, p) dynamics and stochastic EPDiff shooting. The drift stays
 the existing `VelocityField` network, one ResNet block per time step.
@@ -410,6 +411,15 @@ check folding and data-term degradation.
 **Exit:** `apply` produces reproducible ensembles and an uncertainty field.
 
 ### Phase 6: dimension and landmark data (for validation on the hands data)
+
+**Done.** As built: a top-level `dim: 2 | 3` config key (default 3), threaded into
+the fields (`spatial_dim`), FiLM and position-aware conditioning, the isometry
+Jacobian, Procrustes, point-to-plane, joint normalisation and triangle flips. `.npy`
+point arrays load directly (pair and cohort); VTK export writes 2D shapes at z = 0,
+and `load_shape(..., dim=2)` reads such a file back. Poses, augmentation, the e3nn
+field and encoder, and landmark CSVs are rejected at build time for `dim: 2`. Tested
+in `tests/test_dim2.py`; a 40-hand cohort (56 landmarks, `l2` data term) trains.
+The original sketch follows.
 
 1. Add `field.dim` (default 3) for `time_varying` and `stationary`; the literal 3s are
    at [blocks.py:17](../src/resnet_lddmm/resnet_flow/fields/blocks.py#L17) and
