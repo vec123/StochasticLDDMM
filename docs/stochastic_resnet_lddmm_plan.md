@@ -1,8 +1,9 @@
 # Stochastic ResNet-LDDMM: architecture and implementation plan
 
-Status (2026-09-26, branch `phase1-realization`): Phase 1 done; Phase 6 done (the
-flow is dimension-agnostic, see below). Phase 0: git and golden regression tests done;
-the `jacobian_determinants` fix is still open.
+Status (2026-09-26, branch `phase1-realization`): Phase 1 done; Phase 2 done (the
+noise primitives live in `src/noise_fields/`, see §3); Phase 6 done (the flow is
+dimension-agnostic, see below). Phase 0: git and golden regression tests done; the
+`jacobian_determinants` fix is still open.
 Scope: add Eulerian (Kunita / Holm) noise to the existing neural-network flow.
 Out of scope: momentum (q, p) dynamics and stochastic EPDiff shooting. The drift stays
 the existing `VelocityField` network, one ResNet block per time step.
@@ -109,17 +110,22 @@ Why C:
 
 ## 3. Target module layout
 
+As built, the noise is its own package next to `resnet_lddmm`, with no imports from
+`resnet_flow`; the flow will import it, never the other way round.
+
 ```
-resnet_flow/
-  noise/
-    kernels.py      radial kernels k(r) and dk/dr: gaussian, cubic_bspline, matern32, matern52
-    base.py         NoiseField ABC
-    none.py         NoNoise (J = 0), null object
-    grid.py         KernelGridNoise
-    path.py         PathSpec, BrownianPath
-    sampler.py      PathSampler (own torch.Generator, train/eval policies)
-    steps.py        NoiseStep ABC, FrozenFieldFlow; CorrectedEuler (test oracle only)
-    driver.py       NoiseDriver (noise field + path + step), NullDriver
+src/noise_fields/
+  kernels.py        radial kernels k(r) and ∇k: gaussian, cubic_bspline, matern32, matern52,
+                    all normalised to k = 1 − r²/(2ρ²) + o(r²) so ρ means the same for each
+  base.py           NoiseField ABC (displacement; coefficients, ito_correction, variance,
+                    covariance for tests and diagnostics)
+  none.py           NoNoise (J = 0), null object
+  grid.py           KernelNoise (any centres), KernelGridNoise (grid centres), grid_centres
+  path.py           PathSpec, BrownianPath
+  sampler.py        PathSampler (own torch.Generator, train/eval policies)
+  steps.py          NoiseStep ABC, FrozenFieldFlow; CorrectedEuler (test oracle only)
+  driver.py         NoiseDriver (noise field + path + step), NullDriver, make_driver
+src/resnet_lddmm/resnet_flow/
   realization.py    FlowRealization
   flow.py           NeuralODEFlow gains `noise`, `noise_step`, `path_spec()`, `realize()`
   integrators.py    ForwardEuler / ModifiedEuler take a driver
@@ -298,6 +304,14 @@ Every phase has an exit criterion. Phases 1 and 3 must leave deterministic resul
 
 ### Phase 2: noise primitives (standalone, no integration yet)
 
+**Done**, in `src/noise_fields/` (§3), with the Phase 3 drivers included since they
+depend only on the noise side. Beyond the sketch: a `per_channel` amplitude mode
+(stochlandyn's unreduced λ), `KernelNoise` for arbitrary centres, and
+`BrownianPath.coarsened` / `cat` for convergence tests and antithetic pairs. Kernels
+take distances from a direct (non-matmul) `cdist`, so gradients are 0, not NaN, on a
+centre. Tested in `tests/test_noise_fields.py` (40 tests, including all five below).
+The original sketch follows.
+
 1. `kernels.py`: gaussian, cubic B-spline, Matérn 3/2 and 5/2, each with a radial
    derivative. All C².
 2. `NoiseField` ABC, `NoNoise`, `KernelGridNoise`.
@@ -324,7 +338,7 @@ Tests:
 
 ### Phase 3: stochastic integration
 
-1. Add `NoiseDriver` and `NullDriver` (§3).
+1. Add `NoiseDriver` and `NullDriver` (§3). (Done with Phase 2.)
 2. `ForwardEuler` and `ModifiedEuler` accept a driver. Forward: drift step, then
    `advance`. Inverse: `retreat`, then the unchanged drift inverse.
 3. Extend `Trajectory` with `noise_displacements` and `path`.
