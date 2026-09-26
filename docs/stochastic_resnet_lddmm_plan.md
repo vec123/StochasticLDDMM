@@ -1,9 +1,10 @@
 # Stochastic ResNet-LDDMM: architecture and implementation plan
 
 Status (2026-09-26, branch `phase1-realization`): Phase 1 done; Phase 2 done (the
-noise primitives live in `src/noise_fields/`, see §3); integrators built in
-`src/resnet_lddmm/integrators/` but not yet wired into the flow (Phase 3 note);
-Phase 6 done (the flow is dimension-agnostic, see below). Phase 0: git and golden regression tests done; the
+noise primitives, `resnet_flow/noise_fields/`); integrators done and wired into the
+flow (`resnet_flow/integrators/`, Phase 3 note), noise not yet trained with; Phase 6
+done (the flow is dimension-agnostic). The package layout now follows
+[architecture_plan.md](architecture_plan.md), which supersedes §3 below. Phase 0: git and golden regression tests done; the
 `jacobian_determinants` fix is still open.
 Scope: add Eulerian (Kunita / Holm) noise to the existing neural-network flow.
 Out of scope: momentum (q, p) dynamics and stochastic EPDiff shooting. The drift stays
@@ -305,7 +306,7 @@ Every phase has an exit criterion. Phases 1 and 3 must leave deterministic resul
 
 ### Phase 2: noise primitives (standalone, no integration yet)
 
-**Done**, in `src/noise_fields/` (§3), with the Phase 3 drivers included since they
+**Done**, in `resnet_flow/noise_fields/` (§3), with the Phase 3 drivers included since they
 depend only on the noise side. Beyond the sketch: a `per_channel` amplitude mode
 (stochlandyn's unreduced λ), `KernelNoise` for arbitrary centres, and
 `BrownianPath.coarsened` / `cat` for convergence tests and antithetic pairs. Kernels
@@ -340,14 +341,16 @@ Tests:
 ### Phase 3: stochastic integration
 
 **Integrators done; wiring open.** Instead of the Lie splitting of §1, the package
-`src/resnet_lddmm/integrators/` has four unsplit schemes on one `Dynamics` (drift
+`resnet_flow/integrators/` has four unsplit schemes on one `Dynamics` (drift
 network + code, noise field + path): `Euler` (bit-identical to `ForwardEuler` /
 `ModifiedEuler`), `EulerMaruyama` (with the Itô correction, so it solves the same
 Stratonovich model), `Heun`, and `ReversibleHeun` via torchsde (one solve per drift
 block so steps never straddle two ResNet blocks; optional reversible adjoint).
-`Trajectory` moved into the package. `NeuralODEFlow` still uses the old
-`resnet_flow/integrators.py`; the noise-side `FrozenFieldFlow` / `NoiseDriver` are
-unused by the new schemes. Tested in `tests/test_integrators.py`.
+`Trajectory` moved into the package. Since `refactor` the flow is
+`Flow(field, integrator, noise)` and `realize(code, path)` builds the `Dynamics`; the
+old `resnet_flow/integrators.py` and the noise-side `FrozenFieldFlow` / `NoiseDriver`
+are gone. Open: stepper-owned `PathSampler`, config blocks (Phase 4). Tested in
+`tests/test_integrators.py`.
 
 1. Add `NoiseDriver` and `NullDriver` (§3). (Done with Phase 2.)
 2. `ForwardEuler` and `ModifiedEuler` accept a driver. Forward: drift step, then

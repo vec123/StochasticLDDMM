@@ -114,7 +114,6 @@ def triangle_flips(trajectory, faces):
 
     points = trajectory.points  # [K+1, B, N, D]
     K_plus_1, B, N, _ = points.shape
-    F = len(faces)
 
     # Initial orientations at step 0
     p0, p1, p2 = points[0, 0, faces[:, 0]], points[0, 0, faces[:, 1]], points[0, 0, faces[:, 2]]
@@ -166,30 +165,3 @@ def lipschitz_bound(field):
     return product
 
 
-def inverse_residual(trajectory_forward, trajectory_inverse):
-    """Measure ‖φ⁻¹(φ(q)) - q‖ — the numerical invertibility error.
-
-    Comparing forward trajectory end with inverse trajectory end gives a sense
-    of how well the integrator pairs: φ⁻¹ ∘ φ ≈ identity.
-
-    Args:
-        trajectory_forward: Trajectory from forward integration
-        trajectory_inverse: Trajectory from inverse integration (or None if not available)
-
-    Returns:
-        torch.Tensor: norm of the error, or raises if inverse is not available
-
-    Raises:
-        NotImplementedError: if inverse trajectory is None (T21 not yet done)
-    """
-    if trajectory_inverse is None:
-        raise NotImplementedError("Inverse integration not yet implemented (T21)")
-
-    # Compare endpoints: inverse(forward(q0)) should equal q0
-    q_start = trajectory_forward.points[0]  # [B, N, 3]
-    q_end_forward_then_inverse = trajectory_inverse.points[-1]  # [B, N, 3]
-
-    residual = q_end_forward_then_inverse - q_start
-    error = torch.norm(residual, p=2)
-
-    return error

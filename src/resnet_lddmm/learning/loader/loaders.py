@@ -5,7 +5,7 @@ class CohortLoader:
     """Load cohort shapes with graphs, mini-batched over sources.
 
     Converts cohort Shape objects → graph/super_graph/shape tuples, with optional
-    mini-batching over cohort members. Designed to feed both CohortRegistration (T27+)
+    mini-batching over cohort members. Designed to feed both Registration (T27+)
     and encoder integration (T29+).
 
     Yields: (graph, super_graph, source_shape_or_list, template_shape)
@@ -170,7 +170,7 @@ class CohortBatch:
 
 
 class CohortBatchLoader:
-    """Yields batches of cohort shapes for CohortRegistration training.
+    """Yields batches of cohort shapes for Registration training.
 
     Mini-batches shapes over cohort members, yielding (template_batch, sample_batch) tuples
     where template_batch is the canonical reference [1, M, 3] and sample_batch is a CohortBatch

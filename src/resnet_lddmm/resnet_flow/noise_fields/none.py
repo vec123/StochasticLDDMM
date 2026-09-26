@@ -8,7 +8,7 @@ contract when someone calls them directly.
 
 from torch import Tensor
 
-from src.noise_fields.base import NoiseField
+from src.resnet_lddmm.resnet_flow.noise_fields.base import NoiseField
 
 
 class NoNoise(NoiseField):

@@ -11,7 +11,7 @@ subsample draw. Its train/eval switch decides whether eval sees noise at all.
 
 import torch
 
-from src.noise_fields.path import BrownianPath, PathSpec
+from src.resnet_lddmm.resnet_flow.noise_fields.path import BrownianPath, PathSpec
 
 # "sample": fresh N(0, dt/R) increments; "zero": the zero path, i.e. the drift alone.
 POLICIES = ("sample", "zero")

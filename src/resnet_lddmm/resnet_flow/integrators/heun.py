@@ -16,7 +16,7 @@ The inverse runs the same scheme on the reversed SDE: F replaced by
 to O(|F|³) per substep.
 """
 
-from src.resnet_lddmm.integrators.base import SteppingIntegrator
+from src.resnet_lddmm.resnet_flow.integrators.base import SteppingIntegrator
 
 
 class Heun(SteppingIntegrator):

@@ -1,7 +1,6 @@
 """Conditioning strategies: concatenation and FiLM-style modulation."""
 
 from typing import Optional
-import torch
 import torch.nn as nn
 from torch import Tensor
 

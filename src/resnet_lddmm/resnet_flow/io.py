@@ -1,6 +1,6 @@
 """I/O for shapes and trajectories (STEPS T13+, T32)."""
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from typing import Optional
 import os
 
@@ -487,7 +487,6 @@ def export_trajectory(traj, faces, transform, out_dir):
     os.makedirs(out_dir, exist_ok=True)
 
     K_plus_1, B, N, _ = traj.points.shape
-    K = K_plus_1 - 1
 
     saved_paths = []
 

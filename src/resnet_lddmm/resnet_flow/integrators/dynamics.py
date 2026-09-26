@@ -24,7 +24,7 @@ from typing import Callable, Optional
 
 from torch import Tensor
 
-from src.noise_fields import BrownianPath, NoiseField, NoNoise
+from src.resnet_lddmm.resnet_flow.noise_fields import BrownianPath, NoiseField, NoNoise
 
 
 @dataclasses.dataclass(frozen=True, eq=False)

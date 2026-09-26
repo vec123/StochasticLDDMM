@@ -20,9 +20,9 @@ from torch import Tensor
 
 from src.resnet_lddmm.resnet_flow.config import ExperimentCfg
 from src.resnet_lddmm.resnet_flow.io import FrameTransform, Shape
-from src.resnet_lddmm.resnet_flow.losses.mapping_error import apply_pose
-from src.resnet_lddmm.resnet_flow.runner import build_flow, set_default_dtype
-from src.resnet_lddmm.integrators.trajectory import Trajectory
+from src.resnet_lddmm.resnet_flow.assembly import build_flow, set_default_dtype
+from src.resnet_lddmm.resnet_flow.poses import apply_pose
+from src.resnet_lddmm.resnet_flow.integrators.trajectory import Trajectory
 
 
 @dataclass(frozen=True)
@@ -84,7 +84,7 @@ class DeformationClient:
         """Wire a ready-made flow into an inference client.
 
         Args:
-            flow: NeuralODEFlow (or IdentityFlowWrapper) with weights already loaded
+            flow: Flow with weights already loaded
             transform: the run's FrameTransform, from runner.load_pair
             code: [1, n_z] conditioning code, or None for an unconditioned field
             pose: (rotation [1,3,3], translation [1,3]), either may be None
@@ -94,8 +94,7 @@ class DeformationClient:
             chunk_size: integrate this many points at a time, 0 for all at once
 
         Raises:
-            ValueError: on an unknown pose_application, or chunking a field whose
-                velocity is not pointwise
+            ValueError: on an unknown pose_application
         """
         if pose_application not in ("post", "pre"):
             raise ValueError(
@@ -112,14 +111,6 @@ class DeformationClient:
         self.rotation = None if rotation is None else rotation.to(self.device)
         self.translation = None if translation is None else translation.to(self.device)
         self.code = None if code is None else code.to(self.device)
-
-        if self.chunk_size and self._field_is_contextual():
-            raise ValueError(
-                f"chunk_size={self.chunk_size} is not valid for field "
-                f"{type(self._field()).__name__}: its velocity at a point depends on "
-                f"the rest of the cloud, so splitting the cloud changes the answer. "
-                f"Set chunk_size: 0."
-            )
 
     # -- construction ------------------------------------------------------
 
@@ -223,26 +214,14 @@ class DeformationClient:
         if len(chunks) == 1:
             return chunks[0]
 
-        # Concatenate along the POINT axis. Exact up to float round-off, because the
-        # guard in __init__ has already established that each point's velocity is
-        # independent of which chunk its neighbours ended up in.
+        # Concatenate along the POINT axis. Exact up to float round-off: every field
+        # is pointwise, so a point's velocity does not depend on which chunk its
+        # neighbours ended up in.
         return Trajectory(
             points=torch.cat([c.points for c in chunks], dim=2),
             velocities=torch.cat([c.velocities for c in chunks], dim=2),
             dt=chunks[0].dt,
         )
-
-    def _field(self):
-        return self.flow.field
-
-    def _field_is_contextual(self) -> bool:
-        """True when the field reads the whole cloud, not just the point at hand.
-
-        ``set_template`` is the marker the steppers already use to recognise these
-        fields (see PairRegistration._values), so recognising them the same way
-        here keeps one definition of "contextual".
-        """
-        return hasattr(self._field(), "set_template")
 
     def _as_batch(self, points: Tensor) -> Tensor:
         """[N,D] or [1,N,D] -> [1,N,D], D the flow's; anything else is an error, not a guess."""

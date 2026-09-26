@@ -39,9 +39,9 @@ import torch.nn as nn
 import torchsde
 from torch import Tensor
 
-from src.resnet_lddmm.integrators.base import Integrator
-from src.resnet_lddmm.integrators.dynamics import Dynamics
-from src.resnet_lddmm.integrators.trajectory import Trajectory
+from src.resnet_lddmm.resnet_flow.integrators.base import Integrator
+from src.resnet_lddmm.resnet_flow.integrators.dynamics import Dynamics
+from src.resnet_lddmm.resnet_flow.integrators.trajectory import Trajectory
 
 
 class ReversibleHeun(Integrator):

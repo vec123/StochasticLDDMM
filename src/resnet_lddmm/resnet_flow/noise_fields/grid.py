@@ -21,8 +21,8 @@ import torch
 import torch.nn as nn
 from torch import Tensor
 
-from src.noise_fields.base import NoiseField
-from src.noise_fields.kernels import RadialKernel
+from src.resnet_lddmm.resnet_flow.noise_fields.base import NoiseField
+from src.resnet_lddmm.resnet_flow.noise_fields.kernels import RadialKernel
 
 # How many amplitudes λ there are, as the shape they broadcast from to [C, D].
 # shared: one λ (stochlandyn's reduced_parameters); per_direction: one per axis;

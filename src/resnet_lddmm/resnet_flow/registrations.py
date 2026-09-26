@@ -24,19 +24,6 @@ Registry.register("field", "stationary", "src.resnet_lddmm.resnet_flow.fields.ti
 # SO(3)-equivariant stationary field using e3nn SelfInteraction
 Registry.register("field", "equivariant_stationary", "src.resnet_lddmm.resnet_flow.fields.equivariant:EquivariantStationaryField")
 
-# NOT registered, because the modules do not exist (they never have -- no commit
-# in this repo's history contains them):
-#
-#   equivariant_contextual         fields.equivariant_with_context:EquivariantContextualField
-#   equivariant_contextual_simple  fields.equivariant_contextual_simple:EquivariantContextualFieldSimple
-#   equivariant_template           fields.equivariant_template_field:EquivariantTemplateField
-#
-# Registering a target that cannot be imported turns `Registry.create` into a
-# ModuleNotFoundError instead of the registry's own "unknown kind, valid names
-# are ..." -- the registry advertised three fields nobody could build. runner.build
-# still has a branch for each; those now fail on the registry's error, which names
-# the kinds that DO exist. Re-add a line here when the module lands.
-
 # STEPS T9: DataTerm + CDData + L2Data + EMDData
 Registry.register("data_term", "chamfer", "src.resnet_lddmm.resnet_flow.losses.data_terms:CDData")
 Registry.register("data_term", "l2", "src.resnet_lddmm.resnet_flow.losses.data_terms:L2Data")
@@ -79,7 +66,7 @@ Registry.register("pose", "so3", "src.resnet_lddmm.resnet_flow.poses.free:FreeSO
 Registry.register("pose", "se3", "src.resnet_lddmm.resnet_flow.poses.free:FreeSE3")
 
 # IsometryLoss (shape-preserving regularization)
-Registry.register("iso_loss", "isometry", "src.resnet_lddmm.resnet_flow.losses.data_terms:IsometryLoss")
+Registry.register("iso_loss", "isometry", "src.resnet_lddmm.resnet_flow.losses.regularizers:IsometryLoss")
 
 # Config-selected loss terms (loss.terms in the YAML). Each takes a LossContext
 # and returns a scalar or None; see losses/terms.py.
@@ -92,3 +79,14 @@ Registry.register("loss_term", "landmark_guidance", "src.resnet_lddmm.resnet_flo
 Registry.register("augmentation", "none", "src.resnet_lddmm.resnet_flow.augmentation.none:NoAugmentation")
 Registry.register("augmentation", "so3", "src.resnet_lddmm.resnet_flow.augmentation.so3:SO3Augmentation")
 Registry.register("augmentation", "se3", "src.resnet_lddmm.resnet_flow.augmentation.se3:SE3Augmentation")
+
+# Integrators: how drift and noise are discretised, forwards and inversely.
+Registry.register("integrator", "euler", "src.resnet_lddmm.resnet_flow.integrators.euler:Euler")
+Registry.register("integrator", "euler_maruyama", "src.resnet_lddmm.resnet_flow.integrators.euler:EulerMaruyama")
+Registry.register("integrator", "heun", "src.resnet_lddmm.resnet_flow.integrators.heun:Heun")
+Registry.register("integrator", "reversible_heun", "src.resnet_lddmm.resnet_flow.integrators.reversible_heun:ReversibleHeun")
+Registry.register("integrator", "identity", "src.resnet_lddmm.resnet_flow.integrators.identity:Identity")
+
+# Noise fields: the spatial part sigma of the Eulerian noise.
+Registry.register("noise", "none", "src.resnet_lddmm.resnet_flow.noise_fields.none:NoNoise")
+Registry.register("noise", "kernel_grid", "src.resnet_lddmm.resnet_flow.noise_fields.grid:KernelGridNoise")

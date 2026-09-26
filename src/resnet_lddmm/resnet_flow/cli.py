@@ -54,7 +54,7 @@ def main():
         sys.exit(1)
 
     try:
-        ctx = run(cfg)
+        run(cfg)
         print(f"Training complete. Output saved to: {cfg.output_dir}")
     except Exception as e:
         print(f"Runtime error: {e}", file=sys.stderr)

@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Optional, Tuple
 
 import torch
 
@@ -45,7 +44,8 @@ from src.resnet_lddmm.resnet_flow.io import (
     load_shape,
 )
 from src.resnet_lddmm.resnet_flow import registrations  # Side effect: registers all components
-from src.resnet_lddmm.resnet_flow.runner import build_code_source, load_pair, set_default_dtype
+from src.resnet_lddmm.resnet_flow.assembly import build_code_source, set_default_dtype
+from src.resnet_lddmm.resnet_flow.data import load_pair
 
 DEFORMED_NAME = "deformed.vtp"
 MANIFEST_NAME = "apply.json"
@@ -75,7 +75,7 @@ def run(apply_cfg: ApplyCfg):
     set_default_dtype(train_cfg)
 
     # The frame is recomputed from the two TRAINING files, so it is bit-for-bit the
-    # one the weights were fitted in -- see runner.load_pair. The normalised source
+    # one the weights were fitted in -- see data.load_pair. The normalised source
     # it returns is the training template; the template actually deformed is loaded
     # separately below, because a config may point at a different (e.g. denser) file.
     _, target_norm, transform = load_pair(train_cfg)
@@ -133,7 +133,7 @@ def resolve_conditioning(train_cfg: ExperimentCfg, checkpoint: dict, sample: Sha
             f"(which recomputes the code from the target) can be applied."
         )
 
-    code_source = build_code_source(kind, train_cfg.code)
+    code_source = build_code_source(train_cfg.code)
     code_source.load_state_dict(checkpoint["codes"])
     code_source.eval()
 

@@ -17,6 +17,8 @@ import torch
 import torch.nn as nn
 from torch import Tensor
 
+from src.resnet_lddmm.resnet_flow.poses import apply_pose
+
 
 @dataclass(frozen=True)
 class LossContext:
@@ -55,32 +57,8 @@ class LossContext:
 
     @property
     def field(self):
-        """The velocity field, through whichever flow wrapper is in play."""
+        """The drift field the step was flowed with."""
         return None if self.phi is None else self.phi.field
-
-
-def apply_pose(points: Tensor, rotation: Optional[Tensor],
-               translation: Optional[Tensor]) -> Tensor:
-    """Apply a group element to batched points: ``x·R + t``.
-
-    Deliberately mirrors ``mapping_error._apply_encoder_pose`` including its
-    right-multiplication convention. A term that applied ``R·x`` instead would
-    disagree with the data term about which element the encoder predicted, and the
-    two objectives would pull against each other.
-
-    Args:
-        points: [B, N, 3]
-        rotation: [B, 3, 3] or None
-        translation: [B, 3] or None
-
-    Returns:
-        [B, N, 3] transformed points (the input tensor when both are None)
-    """
-    if rotation is not None:
-        points = torch.einsum('bij,bjk->bik', points, rotation)
-    if translation is not None:
-        points = points + translation.unsqueeze(1)
-    return points
 
 
 # Relative singular-value gap below which the SVD backward stops being trustworthy.

@@ -1,7 +1,6 @@
 """Generative sampling from learned code distribution (STEPS T30)."""
 
 import torch
-import numpy as np
 
 
 def sample_codes(Z, n):
@@ -55,7 +54,7 @@ def synthesize(flow, code, template_points):
     This gives φ_z⁻¹(template) in world coordinates.
 
     Args:
-        flow: NeuralODEFlow instance (frozen parameters)
+        flow: Flow instance (frozen parameters)
         code: [1, n_z] or [n_z] code for the shape
         template_points: [1, N, 3] template points in grid domain
 

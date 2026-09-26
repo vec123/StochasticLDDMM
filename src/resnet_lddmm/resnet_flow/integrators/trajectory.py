@@ -1,7 +1,6 @@
 """Trajectory: integrated path with points, velocities, and derived quantities."""
 
 from dataclasses import dataclass
-import torch
 from torch import Tensor
 
 

@@ -1,11 +1,11 @@
-"""noise_fields: kernels, fields, paths, sampler, steps and drivers, in isolation.
+"""noise_fields: kernels, fields, paths and sampler, in isolation.
 
 Run from the repository root:
 
     python -m unittest tests.test_noise_fields
 
-The statistical tests (covariance, Stratonovich mean) draw from fixed generators,
-so they are deterministic; their tolerances are several standard errors wide.
+The statistical test (covariance) draws from fixed generators,
+so it is deterministic; its tolerance is several standard errors wide.
 """
 
 import math
@@ -13,10 +13,9 @@ import unittest
 
 import torch
 
-from src.noise_fields import (
-    KERNELS, BrownianPath, CorrectedEuler, FrozenFieldFlow, KernelGridNoise,
-    KernelNoise, NoiseDriver, NoNoise, NullDriver, PathSampler, PathSpec,
-    grid_centres, make_driver, make_kernel,
+from src.resnet_lddmm.resnet_flow.noise_fields import (
+    KERNELS, BrownianPath, KernelGridNoise, KernelNoise, NoNoise, PathSampler,
+    PathSpec, grid_centres, make_kernel,
 )
 
 _DTYPE = None
@@ -282,59 +281,6 @@ class Statistics(unittest.TestCase):
         self.assertGreater(noise.ito_correction(outside).norm().item(), 0.1 * drift_scale)
 
 
-class Steps(unittest.TestCase):
-
-    def _single_centre(self):
-        # One strongly curved field: a large, easily measured Stratonovich drift.
-        return KernelNoise(make_kernel("gaussian", 0.3), torch.zeros(1, 2), amplitude=0.5)
-
-    def test_frozen_field_flow_is_stratonovich_and_euler_is_ito(self):
-        noise = self._single_centre()
-        h, M = 0.01, 20_000
-        g = torch.Generator().manual_seed(6)
-        dw = torch.randn(M, noise.channels, generator=g) * math.sqrt(h)
-        dw = torch.cat([dw, -dw])  # antithetic: the odd, zero-mean part cancels exactly
-        x = torch.tensor([0.25, 0.1]).expand(2 * M, 1, 2)
-
-        target = h * noise.ito_correction(x[:1])[0, 0]
-        oracle = (CorrectedEuler(h).forward(noise, x, dw) - x).mean(0)[0]
-        torch.testing.assert_close(oracle, target)
-        for S in (1, 2, 4):
-            mean = (FrozenFieldFlow(S).forward(noise, x, dw) - x).mean(0)[0]
-            self.assertLess(((mean - target).norm() / target.norm()).item(), 0.1, f"S={S}")
-
-        euler = noise.displacement(x, dw).mean(0)[0]
-        self.assertLess(euler.norm().item(), 1e-3 * target.norm().item())
-
-    def test_inverse_residual_shrinks_with_substeps(self):
-        noise = _noise(amplitudes="per_channel")
-        g = torch.Generator().manual_seed(7)
-        x = torch.rand(4, 50, 2, generator=g)
-        dw = torch.randn(4, noise.channels, generator=g) * math.sqrt(0.05)
-        residual = {}
-        for S in (1, 2, 4, 8):
-            step = FrozenFieldFlow(S)
-            back = step.inverse(noise, step.forward(noise, x, dw), dw)
-            residual[S] = (back - x).norm(dim=-1).max().item()
-        self.assertGreater(residual[1], 0.0)
-        self.assertLess(residual[2], residual[1])
-        self.assertLess(residual[4], residual[2])
-        self.assertLess(residual[8], residual[4])
-        self.assertLess(residual[4] / residual[1], 0.15)   # Heun: about S⁻²
-
-    def test_zero_increment_is_the_identity_exactly(self):
-        noise = _noise()
-        x = torch.rand(2, 20, 2)
-        q = FrozenFieldFlow(3).forward(noise, x, torch.zeros(2, noise.channels))
-        self.assertTrue(torch.equal(q, x))
-
-    def test_bad_arguments(self):
-        with self.assertRaises(ValueError):
-            FrozenFieldFlow(0)
-        with self.assertRaises(ValueError):
-            CorrectedEuler(0.0)
-
-
 class Paths(unittest.TestCase):
 
     def _path(self, K=3, R=4, B=2, J=5, seed=8):
@@ -433,53 +379,6 @@ class Sampler(unittest.TestCase):
         resumed = PathSampler(seed=99)
         resumed.load_state_dict(state)
         self.assertTrue(torch.equal(resumed.sample(self.spec).dw, expected.dw))
-
-
-class Drivers(unittest.TestCase):
-
-    def _setup(self, R=3, B=2):
-        noise = _noise(amplitudes="per_channel")
-        spec = PathSpec(steps=4, resolution=R, batch=B, channels=noise.channels)
-        return noise, PathSampler(seed=5).sample(spec)
-
-    def test_make_driver_picks_the_null_driver_when_nothing_moves(self):
-        noise, path = self._setup()
-        step = FrozenFieldFlow(2)
-        self.assertIsInstance(make_driver(noise, step, path), NoiseDriver)
-        self.assertIsInstance(make_driver(noise, step, BrownianPath.zeros(path.spec)), NullDriver)
-        zero_channels = BrownianPath.zeros(PathSpec(4, 3, 2, 0))
-        self.assertIsInstance(make_driver(NoNoise(), step, zero_channels), NullDriver)
-
-    def test_null_driver_returns_the_same_tensor(self):
-        q = torch.rand(2, 5, 2)
-        self.assertIs(NullDriver().advance(q, 0), q)
-        self.assertIs(NullDriver().retreat(q, 0), q)
-
-    def test_advance_runs_the_r_increments_of_step_k_in_order(self):
-        noise, path = self._setup()
-        step = FrozenFieldFlow(2)
-        q = torch.rand(2, 30, 2)
-        expected = q
-        for r in range(3):
-            expected = step.forward(noise, expected, path.increment(2, r))
-        self.assertTrue(torch.equal(NoiseDriver(noise, step, path).advance(q, 2), expected))
-
-    def test_retreat_undoes_advance(self):
-        noise, path = self._setup()
-        driver = NoiseDriver(noise, FrozenFieldFlow(8), path)
-        q = torch.rand(2, 30, 2)
-        moved = driver.advance(q, 1)
-        movement = (moved - q).abs().max().item()
-        self.assertGreater(movement, 1e-2)
-        self.assertLess((driver.retreat(moved, 1) - q).abs().max().item(), 1e-2 * movement)
-
-    def test_mismatches_are_errors(self):
-        noise, path = self._setup()
-        driver = NoiseDriver(noise, FrozenFieldFlow(), path)
-        with self.assertRaisesRegex(ValueError, "batch"):
-            driver.advance(torch.rand(3, 5, 2), 0)
-        with self.assertRaisesRegex(ValueError, "channels"):
-            NoiseDriver(noise, FrozenFieldFlow(), BrownianPath(torch.zeros(4, 3, 2, 7)))
 
 
 if __name__ == "__main__":

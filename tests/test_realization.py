@@ -11,8 +11,8 @@ import torch
 
 from src.resnet_lddmm.resnet_flow.conditioning.film import ConcatConditioning
 from src.resnet_lddmm.resnet_flow.fields.time_varying import TimeVaryingField
-from src.resnet_lddmm.resnet_flow.flow import IdentityFlowWrapper, NeuralODEFlow
-from src.resnet_lddmm.resnet_flow.integrators import ForwardEuler, ModifiedEuler
+from src.resnet_lddmm.resnet_flow.flow import Flow
+from src.resnet_lddmm.resnet_flow.integrators import Euler, Identity
 from src.resnet_lddmm.resnet_flow.realization import FlowRealization
 
 
@@ -24,7 +24,7 @@ def _flow(n_z=None, num_steps=3):
     torch.manual_seed(0)
     for block in field.blocks:
         torch.nn.init.normal_(block.proj.weight, std=0.1)
-    return NeuralODEFlow(field, ForwardEuler(), ModifiedEuler(), num_steps=num_steps)
+    return Flow(field, num_steps=num_steps)
 
 
 class DirectCallsAreRejected(unittest.TestCase):
@@ -36,10 +36,10 @@ class DirectCallsAreRejected(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "realize"):
             flow.inverse(torch.rand(1, 5, 3))
 
-    def test_identity_wrapper_raises_too(self):
-        wrapper = IdentityFlowWrapper(_flow())
+    def test_frozen_flow_raises_too(self):
+        frozen = Flow(_flow().field, integrator=Identity(), num_steps=3)
         with self.assertRaisesRegex(TypeError, "realize"):
-            wrapper(torch.rand(1, 5, 3))
+            frozen(torch.rand(1, 5, 3))
 
 
 class Broadcasting(unittest.TestCase):
@@ -69,9 +69,9 @@ class OneMapEverywhere(unittest.TestCase):
         code = torch.rand(2, 2)
         points = torch.rand(2, 9, 3)
         phi = flow.realize(code)
-        expected = flow.direct.integrate(points, flow.field, code, flow.num_steps)
+        expected = Euler().forward(points, phi.dynamics)
         self.assertTrue(torch.equal(phi(points).points, expected.points))
-        expected_inv = flow.inv.integrate(points, flow.field, code, flow.num_steps)
+        expected_inv = Euler().inverse(points, phi.dynamics)
         self.assertTrue(torch.equal(phi.inverse(points).points, expected_inv.points))
 
     def test_subset_of_points_follows_the_same_map(self):
@@ -111,13 +111,26 @@ class Detached(unittest.TestCase):
 
 class IdentityRealization(unittest.TestCase):
 
-    def test_identity_wrapper_leaves_points_unchanged(self):
-        phi = IdentityFlowWrapper(_flow()).realize()
+    def test_identity_integrator_leaves_points_unchanged(self):
+        flow = Flow(_flow().field, integrator=Identity(), num_steps=3)
+        self.assertTrue(flow.frozen)
+        phi = flow.realize()
         self.assertIsInstance(phi, FlowRealization)
         points = torch.rand(1, 8, 3)
         self.assertTrue(torch.equal(phi(points).end, points))
         self.assertTrue(torch.equal(phi.inverse(points).end, points))
         self.assertEqual(phi(points).kinetic_energy().item(), 0.0)
+
+    def test_frozen_flow_keeps_the_state_dict_keys(self):
+        # Freezing is a choice of integrator, so a pose-only checkpoint loads into a
+        # live flow and back -- including the old IdentityFlowWrapper layout.
+        live = _flow()
+        frozen = Flow(_flow().field, integrator=Identity(), num_steps=3)
+        self.assertEqual(set(frozen.state_dict()), set(live.state_dict()))
+        legacy = {"wrapped_flow." + k: v for k, v in live.state_dict().items()}
+        frozen.load_state_dict(legacy)
+        for key, value in live.state_dict().items():
+            self.assertTrue(torch.equal(frozen.state_dict()[key], value))
 
 
 if __name__ == "__main__":

@@ -1,39 +1,50 @@
-"""Pair registration stepper for Milestone A (per-pair training)."""
+"""Registration: the training stepper, for pair and cohort mode alike.
+
+Pair mode is a cohort of one: the loader yields (template, sample) with the sample
+a Shape, where cohort mode yields a CohortBatch of several shapes with their ids.
+Everything the stepper does with them -- augment, encode, realise the flow once,
+score it, add the configured terms -- is the same, so there is one class.
+"""
+
+import dataclasses
 
 import torch
-from src.resnet_lddmm.learning.losses.composer import LossComposer
+
+from src.resnet_lddmm.resnet_flow.augmentation.none import NoAugmentation
 from src.resnet_lddmm.resnet_flow.losses.terms import LossContext
 from src.resnet_lddmm.resnet_flow.losses import BidirectionalMappingError
-from src.resnet_lddmm.resnet_flow.io import Shape
 from src.resnet_lddmm.resnet_flow.registration.full_resolution import full_resolution_trajectories
 
 
-class PairRegistration:
-    """One-to-one shape registration with optional code regularisation.
+class Registration:
+    """Registers samples to a template with a learned flow and per-shape codes.
 
-    Uses a mapping error strategy (unidirectional or bidirectional) to compute
-    data and kinetic terms. Optionally includes code regularization and isometry loss.
-    Implements both the training loop (train_step) and the four-method protocol
-    (state_dict, load_state_dict, train, eval) for reused callbacks.
+    Uses a mapping error strategy (unidirectional or bidirectional) for the data
+    and kinetic terms, plus optional code regularisation, isometry and configured
+    terms. Implements the training loop (train_step / eval_step) and the
+    four-method protocol (state_dict, load_state_dict, train, eval) the callbacks
+    and checkpointing rely on.
 
     Each step binds the flow to its code ONCE (``flow.realize``) and hands that
     realization to every consumer, so the mapping error, the configured terms and
     the full-resolution export all apply the same map.
     """
 
-    def __init__(self, flow, code_source, data_term, mapping_error, composer, optimizer, iso_loss=None, augmentation=None, use_encoder_pose=False, loss_terms=None, save_full=False):
+    def __init__(self, flow, code_source, data_term, mapping_error, composer, optimizer,
+                 iso_loss=None, augmentation=None, use_encoder_pose=False, loss_terms=None,
+                 save_full=False):
         """Initialize the registration stepper.
 
         Args:
-            flow: NeuralODEFlow instance
-            code_source: ShapeCode instance (e.g., NoCode or AutoDecoderCodes)
+            flow: Flow instance
+            code_source: ShapeCode instance (NoCode, AutoDecoderCodes, EncoderCodes)
             data_term: DataTerm instance (e.g., CDData or L2Data)
-            mapping_error: MappingError strategy (UnidirectionalMappingError or BidirectionalMappingError)
+            mapping_error: UnidirectionalMappingError or BidirectionalMappingError
             composer: LossComposer instance
-            optimizer: torch optimizer instance
-            iso_loss: IsometryLoss instance (optional, created by runner if enabled)
+            optimizer: torch optimizer, param groups [flow, code source]
+            iso_loss: IsometryLoss instance (optional, created by assembly if enabled)
             augmentation: Augmentation instance (optional; defaults to NoAugmentation)
-            use_encoder_pose: bool, whether to extract and apply encoder pose from code_source
+            use_encoder_pose: apply the code source's pose (get_pose) in the mapping error
             loss_terms: dict of {name: term module} from cfg.loss.terms (optional)
             save_full: record each step's full-resolution trajectories for export
                 (loss.save_full); only does work while the loss subsamples
@@ -45,51 +56,35 @@ class PairRegistration:
         self.composer = composer
         self.optimizer = optimizer
         self.iso_loss = iso_loss
-        self.augmentation = augmentation
+        self.augmentation = NoAugmentation() if augmentation is None else augmentation
         self.use_encoder_pose = use_encoder_pose
         self.loss_terms = loss_terms or {}
-        if self.augmentation is None:
-            from src.resnet_lddmm.resnet_flow.augmentation.none import NoAugmentation
-            self.augmentation = NoAugmentation()
         self.is_bidirectional = isinstance(mapping_error, BidirectionalMappingError)
         self.save_full = save_full
-        self.backward_traj = None  # Stored when bidirectional
-        self.augmented_sample = None  # Store augmented sample for logger access
-        self.last_phi = None  # The step's FlowRealization, for callbacks
-        self.last_fwd_traj_full = None  # Full-resolution trajectories when save_full
+        # What the last step saw, for callbacks.
+        self.augmented_sample = None
+        self.last_phi = None      # the step's FlowRealization
+        self.last_result = None   # the step's MappingResult
+        self.last_fwd_traj_full = None  # full-resolution trajectories when save_full
         self.last_bwd_traj_full = None
 
     def _values(self, template, sample):
-        """Compute trajectory and per-term loss values.
+        """Compute the forward trajectory and per-term loss values.
 
         Args:
-            template: batch-like with .points [B,N,3] (canonical reference, where flow starts)
-            sample: batch-like with .points [B,M,3] (input to be augmented and encoded)
+            template: batch with .points [1, N, D] (canonical reference, where the flow starts)
+            sample: Shape or CohortBatch with .points [B, M, D] (input to augment and encode)
 
         Returns:
-            (fwd_traj, values_dict) where values_dict has keys for data, kinetic, code_reg, isometry
+            (fwd_traj, values) with values keyed by composer term name
         """
-        # Set template on field if it's a contextual field
-        if hasattr(self.flow.field, 'set_template'):
-            self.flow.field.set_template(template.points)
-
-        # Apply augmentation to sample points (random SO(3) or SE(3) transformation)
-        augmented_points = self.augmentation(sample.points)
-
-        # Create augmented batch with transformed points, preserving other fields
-        augmented_sample = Shape(
-            points=augmented_points,
-            faces=sample.faces,
-            weights=sample.weights,
-            normals=getattr(sample, 'normals', None),
-        )
-
-        # Store augmented sample for logger access
+        # Random SO(3)/SE(3) element on the sample points; every other field of the
+        # batch (faces, weights, normals, shape ids) is carried over unchanged.
+        augmented_sample = dataclasses.replace(sample, points=self.augmentation(sample.points))
         self.augmented_sample = augmented_sample
 
         code = self.code_source(augmented_sample)
 
-        # Extract encoder pose if enabled
         encoder_pose = None
         if self.use_encoder_pose and hasattr(self.code_source, 'get_pose'):
             encoder_pose = self.code_source.get_pose()
@@ -98,18 +93,9 @@ class PairRegistration:
         phi = self.flow.realize(code)
         self.last_phi = phi
 
-        # Use mapping error strategy: flow deforms template to match augmented sample
-        # template is the canonical reference (fixed), sample is what we compare against
-        data, kinetic = self.mapping_error(phi, self.data_term, template, augmented_sample, encoder_pose=encoder_pose)
-
-        # Use trajectory computed by mapping_error (avoids double computation with subsampling)
-        fwd_traj = self.mapping_error.last_fwd_traj
-
-        # For bidirectional mode, use backward trajectory from mapping_error
-        if self.is_bidirectional:
-            self.backward_traj = self.mapping_error.last_bwd_traj
-        else:
-            self.backward_traj = None
+        result = self.mapping_error(phi, self.data_term, template, augmented_sample,
+                                    encoder_pose=encoder_pose)
+        self.last_result = result
 
         if self.save_full:
             self.last_fwd_traj_full, self.last_bwd_traj_full = full_resolution_trajectories(
@@ -117,15 +103,15 @@ class PairRegistration:
                 self.is_bidirectional)
 
         values = {
-            "data": data,
-            "kinetic": kinetic,
+            "data": result.data,
+            "kinetic": result.kinetic,
             "code_reg": self.code_source.penalty(),
         }
 
-        # Add isometry loss if enabled. The realization carries the code the
-        # trajectory was flowed with, which a conditioned field cannot do without.
+        # The realization carries the code the trajectory was flowed with, which a
+        # conditioned field cannot do without.
         if self.iso_loss is not None:
-            values["isometry"] = self.iso_loss(fwd_traj, phi)
+            values["isometry"] = self.iso_loss(result.fwd, phi)
 
         # Configured extra terms (loss.terms). Each returns a scalar or None; the
         # composer skips None, so mode-dependent terms need no branch here. Adding
@@ -133,12 +119,12 @@ class PairRegistration:
         if self.loss_terms:
             ctx = LossContext(
                 phi=phi,
-                template_points=self.mapping_error.last_template_points,
-                sample_points=self.mapping_error.last_sample_points,
-                fwd_traj=fwd_traj,
-                bwd_traj=self.backward_traj,
+                template_points=result.template_points,
+                sample_points=result.sample_points,
+                fwd_traj=result.fwd,
+                bwd_traj=result.bwd,
                 pred=None,
-                encoder_pose=self.mapping_error.last_effective_pose,
+                encoder_pose=result.pose,
                 augmentation_pose=self.augmentation.last_element(),
                 data_term=self.data_term,
                 code_source=self.code_source,
@@ -147,14 +133,10 @@ class PairRegistration:
             )
             values.update({name: term(ctx) for name, term in self.loss_terms.items()})
 
-        return fwd_traj, values
+        return result.fwd, values
 
     def train_step(self, template, sample):
         """One gradient step: forward, loss, backward, optimizer step.
-
-        Args:
-            template: template (canonical reference)
-            sample: sample shape (input to encode and augment)
 
         Returns:
             (trajectory, loss_float, breakdown_dict)
@@ -168,11 +150,7 @@ class PairRegistration:
 
     @torch.no_grad()
     def eval_step(self, template, sample):
-        """Evaluate loss without gradient accumulation.
-
-        Args:
-            template: template (canonical reference)
-            sample: sample shape (input to encode and augment)
+        """Evaluate the loss without gradient accumulation.
 
         Returns:
             (trajectory, loss_float, breakdown_dict)
@@ -200,8 +178,7 @@ class PairRegistration:
         PARTIAL restore possible: a warm start hands in ``{"flow": ...}`` alone
         so the new run keeps its own fresh optimizer. WHICH parts to restore is
         the caller's policy (see config.InitCfg.parts) -- this class only owns
-        what its state consists of, and validating the parts here would put that
-        policy in two places.
+        what its state consists of.
 
         Args:
             state: dict with any subset of "flow", "codes", "optimizer"

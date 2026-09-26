@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field as dataclass_field, replace as dataclass_replace
-from typing import Optional, List, Any, Dict
+from typing import Optional, List
 
 from src.core.config import reject_unknown_keys
 
@@ -275,7 +275,7 @@ class LossCfg:
     # Kwargs for landmarks.build_landmark_term_kwargs (sigma_floor, heatmap_prefix,
     # label_weights, hard_precision) -- NOT constructor kwargs for the module
     # itself (unlike the other *_kwargs fields above), because LandmarkGuidanceLoss's
-    # constructor takes already resolved tensors, not raw floats. See runner._build_pair.
+    # constructor takes already resolved tensors, not raw floats. See assembly._add_field_weighted_chamfer.
     # label_weights: {label: weight} is BOTH the inclusion filter and a SOFT,
     # Mahalanobis-style multiplier on top of that label's annotator-agreement
     # -derived precision -- e.g. {n: 3.0, sn: 0.5} leans harder on the

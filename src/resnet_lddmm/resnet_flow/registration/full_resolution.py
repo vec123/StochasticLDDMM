@@ -4,7 +4,7 @@ from typing import Optional, Tuple
 
 import torch
 
-from src.resnet_lddmm.integrators.trajectory import Trajectory
+from src.resnet_lddmm.resnet_flow.integrators.trajectory import Trajectory
 
 
 def full_resolution_trajectories(phi, template, sample, subsample_n: Optional[int],

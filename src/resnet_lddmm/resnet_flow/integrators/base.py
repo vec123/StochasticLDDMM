@@ -16,8 +16,8 @@ from typing import Tuple
 import torch
 from torch import Tensor
 
-from src.resnet_lddmm.integrators.dynamics import Dynamics
-from src.resnet_lddmm.integrators.trajectory import Trajectory
+from src.resnet_lddmm.resnet_flow.integrators.dynamics import Dynamics
+from src.resnet_lddmm.resnet_flow.integrators.trajectory import Trajectory
 
 
 class Integrator(abc.ABC):

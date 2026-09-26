@@ -14,7 +14,7 @@ import unittest
 import numpy as np
 import torch
 
-from src.resnet_lddmm.resnet_flow import runner
+from src.resnet_lddmm.resnet_flow import assembly, runner
 from src.resnet_lddmm.resnet_flow.apply.client import DeformationClient
 from src.resnet_lddmm.resnet_flow.conditioning.film import ConcatConditioning, FiLMConditioning
 from src.resnet_lddmm.resnet_flow.conditioning.position_aware import PositionAware
@@ -22,14 +22,13 @@ from src.resnet_lddmm.resnet_flow.config import ExperimentCfg
 from src.resnet_lddmm.resnet_flow.diagnostics import triangle_flips
 from src.resnet_lddmm.resnet_flow.fields.base import VelocityField
 from src.resnet_lddmm.resnet_flow.fields.time_varying import StationaryField, TimeVaryingField
-from src.resnet_lddmm.resnet_flow.flow import NeuralODEFlow
-from src.resnet_lddmm.resnet_flow.integrators import ForwardEuler, ModifiedEuler
+from src.resnet_lddmm.resnet_flow.flow import Flow
 from src.resnet_lddmm.resnet_flow.io import (
     Shape, export_shape, FrameTransform, joint_normalize, load_shape,
 )
-from src.resnet_lddmm.resnet_flow.losses.data_terms import IsometryLoss
+from src.resnet_lddmm.resnet_flow.losses.regularizers import IsometryLoss
 from src.resnet_lddmm.resnet_flow.losses.terms import procrustes_rotation
-from src.resnet_lddmm.integrators.trajectory import Trajectory
+from src.resnet_lddmm.resnet_flow.integrators.trajectory import Trajectory
 
 
 def ellipse(a, b, n=40, bend=0.0):
@@ -53,7 +52,7 @@ class LinearField(VelocityField):
 
 
 def _linear_flow(A, num_steps=4):
-    return NeuralODEFlow(LinearField(A), ForwardEuler(), ModifiedEuler(), num_steps=num_steps)
+    return Flow(LinearField(A), num_steps=num_steps)
 
 
 class Components(unittest.TestCase):
@@ -185,7 +184,7 @@ class EndToEnd(unittest.TestCase):
         return ExperimentCfg.from_dict(cfg)
 
     def _train(self, cfg, steps=8):
-        stepper, loader, transform = runner.build(cfg)
+        stepper, loader, transform = assembly.build(cfg)
         batches = iter(loader)
         records = []
         for _ in range(steps):
@@ -206,7 +205,7 @@ class EndToEnd(unittest.TestCase):
         cfg = self._cfg("bidirectional", field={"kind": "stationary", "num_steps": 3},
                         loss={"direction": "bidirectional", "flow_rotation_penalty_weight": 0.01})
         stepper, _, pred, records = self._train(cfg, steps=3)
-        self.assertEqual(stepper.backward_traj.points.shape[-1], 2)
+        self.assertEqual(stepper.last_result.bwd.points.shape[-1], 2)
         self.assertIn("flow_rotation_penalty", records[-1])
         self.assertTrue(all(math.isfinite(r["loss"]) for r in records))
 
@@ -250,7 +249,7 @@ class ThreeDOnlyIsRejected(unittest.TestCase):
         cfg = {"dim": 2, "source": "unused.npy", "target": "unused.npy",
                "output_dir": tempfile.mkdtemp()}
         cfg.update(overrides)
-        runner.build(ExperimentCfg.from_dict(cfg))
+        assembly.build(ExperimentCfg.from_dict(cfg))
 
     def test_rejections(self):
         cases = {

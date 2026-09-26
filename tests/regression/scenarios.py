@@ -19,7 +19,7 @@ import os
 import numpy as np
 import torch
 
-from src.resnet_lddmm.resnet_flow import runner
+from src.resnet_lddmm.resnet_flow import assembly
 from src.resnet_lddmm.resnet_flow import generate
 from src.resnet_lddmm.resnet_flow.apply.client import DeformationClient
 from src.resnet_lddmm.resnet_flow.config import ExperimentCfg
@@ -196,7 +196,7 @@ def _state(module):
 def run_scenario(name, cfg_dict):
     """Train STEPS steps and return everything a regression should pin down."""
     cfg = ExperimentCfg.from_dict(cfg_dict)
-    stepper, loader, transform = runner.build(cfg)
+    stepper, loader, transform = assembly.build(cfg)
     batches = iter(loader)
 
     records = []
@@ -210,8 +210,8 @@ def run_scenario(name, cfg_dict):
         "records": records,
         "pred": pred.points.detach().clone(),
         "velocities": pred.velocities.detach().clone(),
-        "backward": (None if stepper.backward_traj is None
-                     else stepper.backward_traj.points.detach().clone()),
+        "backward": (None if stepper.last_result.bwd is None
+                     else stepper.last_result.bwd.points.detach().clone()),
         "fwd_full": _full_trajectory(stepper, "fwd"),
         "bwd_full": _full_trajectory(stepper, "bwd"),
         "flow_state": _state(stepper.flow),

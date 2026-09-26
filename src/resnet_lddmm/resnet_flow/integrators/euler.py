@@ -6,7 +6,8 @@ Forward substep, h = dt/R:
     Euler–Maruyama   q + h v_k(q) + σ(q) ΔW + h c(q),   c = ½ Σ_l (σ_l·∇)σ_l
 
 Euler with R = 1 IS the ResNet: one block, one residual update. Its inverse is
-the existing ModifiedEuler, bit for bit (see _PicardInverse).
+the flow's original predictor-corrector (ModifiedEuler), bit for bit (see
+_PicardInverse).
 
 The correction c is what makes Euler–Maruyama solve the Stratonovich model the
 other schemes solve: EM is an Itô scheme, and the Itô form of dφ = v dt + σ∘dW is
@@ -15,7 +16,7 @@ drifts towards (or away from) regions of higher noise variance -- which is still
 available as ``stratonovich=False``, for comparison only.
 """
 
-from src.resnet_lddmm.integrators.base import SteppingIntegrator
+from src.resnet_lddmm.resnet_flow.integrators.base import SteppingIntegrator
 
 
 class _PicardInverse(SteppingIntegrator):
@@ -24,8 +25,8 @@ class _PicardInverse(SteppingIntegrator):
 
     The exact inverse y of q = y + F(y) solves y = q − F(y). Iterating that from
     y = q converges while F is a contraction (h·Lip(v) < 1, a small ΔW); two
-    iterations -- predictor, corrector -- are ModifiedEuler's predictor/corrector,
-    exactly. Each extra iteration costs one evaluation of F and shrinks the
+    iterations -- predictor, corrector -- are the original ModifiedEuler's
+    predictor/corrector, exactly. Each extra iteration costs one evaluation of F and shrinks the
     residual by another factor of about h·Lip(v).
     """
 

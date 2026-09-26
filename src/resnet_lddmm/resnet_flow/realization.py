@@ -1,47 +1,60 @@
-"""FlowRealization: one step's deformation, a flow bound to its code."""
+"""FlowRealization: one step's deformation, a flow bound to its code and path."""
 
 from typing import Optional
 
 from torch import Tensor
 
-from src.resnet_lddmm.integrators.trajectory import Trajectory
+from src.resnet_lddmm.resnet_flow.integrators import Dynamics, Trajectory
 
 
 class FlowRealization:
-    """The deformation of ONE training step: a flow bound to the code it runs with.
+    """The deformation of ONE training step: a flow bound to its code and noise path.
 
     Everything that deforms points during a step -- the mapping error (forward and
     inverse), the landmark and equivariance terms, the full-resolution export, the
-    apply chunks -- applies THIS object instead of reassembling ``(flow, code)``
-    itself. "Every consumer applies the same map" then holds by construction
-    rather than by each call site passing the right code, which is also what will
-    let the stochastic flow share one Brownian path across all of them.
+    apply chunks -- applies THIS object instead of reassembling ``(flow, code,
+    path)`` itself. "Every consumer applies the same map" then holds by
+    construction rather than by each call site passing the right code and noise.
 
-    Not an nn.Module: it owns no parameters, only references. The flow's
-    parameters stay live, so gradients reach them through every application.
+    Holds the Dynamics the integrator solves (drift + code, noise + path). Not an
+    nn.Module: it owns no parameters, only references, so gradients reach the
+    flow's parameters through every application.
 
-    Build one with ``flow.realize(code)``; this is the only way a flow is applied.
+    Build one with ``flow.realize(code, path)``; this is the only way a flow is
+    applied.
     """
 
-    def __init__(self, flow, code: Optional[Tensor] = None):
-        """Bind a flow to a code.
+    def __init__(self, flow, code: Optional[Tensor] = None, path=None):
+        """Bind a flow to a code and a path.
 
         Args:
-            flow: a Flow (NeuralODEFlow or IdentityFlowWrapper)
+            flow: a Flow
             code: [B, n_z] per-shape code, or None for an unconditioned field
+            path: BrownianPath [K, R, B, J], or None for the drift alone
         """
         self.flow = flow
-        self.code = code
+        self.dynamics = Dynamics(flow.field, flow.num_steps, code=code,
+                                 noise=flow.noise, path=path)
+
+    @property
+    def code(self) -> Optional[Tensor]:
+        return self.dynamics.code
+
+    @property
+    def path(self):
+        return self.dynamics.path
 
     @property
     def field(self):
-        """The velocity field this realization integrates."""
-        return self.flow.field
+        """The drift field this realization integrates."""
+        return self.dynamics.field
 
     @property
     def batch(self) -> Optional[int]:
         """Shapes this realization deforms at once; None when any batch is accepted."""
-        return None if self.code is None else self.code.shape[0]
+        if self.code is not None:
+            return self.code.shape[0]
+        return None if self.path is None else self.path.batch
 
     def expand(self, points: Tensor) -> Tensor:
         """Broadcast a single cloud across this realization's batch.
@@ -78,10 +91,10 @@ class FlowRealization:
         Returns:
             Trajectory with points [K+1, B, N, D]
         """
-        return self.flow._integrate(self.expand(points), self.code)
+        return self.flow.integrator.forward(self.expand(points), self.dynamics)
 
     def inverse(self, points: Tensor) -> Trajectory:
-        """Deform points backward: phi^-1(points).
+        """Deform points backward: phi^-1(points), on the same path.
 
         Args:
             points: [1, N, D] or [B, N, D]
@@ -89,12 +102,16 @@ class FlowRealization:
         Returns:
             Trajectory with points [K+1, B, N, D]
         """
-        return self.flow._integrate_inverse(self.expand(points), self.code)
+        return self.flow.integrator.inverse(self.expand(points), self.dynamics)
 
     def detached(self) -> "FlowRealization":
-        """The same map with its code cut out of the graph.
+        """The same map with its code and path cut out of the graph.
 
         Gradient still reaches the flow's parameters; it no longer reaches whatever
-        produced the code (an encoder, a code table).
+        produced the code (an encoder, a code table) or the path (a control).
         """
-        return FlowRealization(self.flow, None if self.code is None else self.code.detach())
+        return FlowRealization(
+            self.flow,
+            None if self.code is None else self.code.detach(),
+            None if self.path is None else self.path.detach(),
+        )

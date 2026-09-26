@@ -17,7 +17,7 @@ class ShapeCode(nn.Module, abc.ABC):
     and code are orthogonal -- the code conditions the velocity field, the pose
     transforms geometry -- so this is composition, not a second responsibility:
     any code kind can be given any pose kind. ``get_pose`` below is the whole of
-    the integration, and it is what PairRegistration and the pose callbacks
+    the integration, and it is what Registration and the pose callbacks
     duck-type on. EncoderCodes overrides it, because its pose is PREDICTED from
     the sample rather than stored.
     """

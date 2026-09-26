@@ -12,15 +12,16 @@ import unittest
 import torch
 import torch.nn as nn
 
-from src.noise_fields import (
+from src.resnet_lddmm.resnet_flow.noise_fields import (
     BrownianPath, KernelGridNoise, KernelNoise, NoNoise, PathSampler, PathSpec, make_kernel,
 )
-from src.resnet_lddmm.integrators import (
-    INTEGRATORS, Dynamics, Euler, EulerMaruyama, Heun, ReversibleHeun,
+from src.resnet_lddmm.learning.registry import Registry
+from src.resnet_lddmm.resnet_flow import registrations  # noqa: F401  (registers integrators)
+from src.resnet_lddmm.resnet_flow.integrators import (
+    Dynamics, Euler, EulerMaruyama, Heun, Identity, ReversibleHeun,
 )
 from src.resnet_lddmm.resnet_flow.conditioning.film import ConcatConditioning
 from src.resnet_lddmm.resnet_flow.fields.time_varying import TimeVaryingField
-from src.resnet_lddmm.resnet_flow.integrators import ForwardEuler, ModifiedEuler
 
 _DTYPE = None
 STOCHASTIC = (EulerMaruyama, Heun, ReversibleHeun)
@@ -59,6 +60,32 @@ def _points(B=3, N=20, dim=2, seed=2):
     return torch.rand(B, N, dim, generator=torch.Generator().manual_seed(seed))
 
 
+def _resnet_forward(q, field, code, K):
+    """The flow's original ForwardEuler, verbatim: q_{k+1} = q_k + dt v_k(q_k)."""
+    dt = 1.0 / K
+    points, velocities = [q], []
+    for k in range(K):
+        v = field(q, step=k, code=code)
+        q = q + dt * v
+        points.append(q)
+        velocities.append(v)
+    return torch.stack(points), torch.stack(velocities)
+
+
+def _resnet_inverse(q, field, code, K):
+    """The flow's original ModifiedEuler, verbatim: predictor, then corrector."""
+    dt = 1.0 / K
+    points, velocities = [q], []
+    for k in reversed(range(K)):
+        v_hat = field(q, step=k, code=code)
+        q_pred = q - dt * v_hat
+        v = field(q_pred, step=k, code=code)
+        q = q - dt * v
+        points.append(q)
+        velocities.append(v)
+    return torch.stack(points), torch.stack(velocities)
+
+
 class _Linear(nn.Module):
     """v(x) = A x, stationary: the exact flow is x ↦ exp(A) x."""
 
@@ -71,7 +98,7 @@ class _Linear(nn.Module):
 
 
 class EulerIsTheResNetStep(unittest.TestCase):
-    """The new Euler must be a drop-in for the flow's ForwardEuler / ModifiedEuler."""
+    """Euler must stay the flow's original ForwardEuler / ModifiedEuler, bit for bit."""
 
     def test_bitwise_equal_to_forward_and_modified_euler(self):
         for dim, n_z in ((2, None), (3, 4)):
@@ -80,11 +107,12 @@ class EulerIsTheResNetStep(unittest.TestCase):
             q = _points(dim=dim)
             code = None if n_z is None else torch.randn(3, n_z)
             dynamics = Dynamics(field, K, code=code)
-            for new, old in ((Euler().forward(q, dynamics), ForwardEuler().integrate(q, field, code, K)),
-                             (Euler().inverse(q, dynamics), ModifiedEuler().integrate(q, field, code, K))):
-                self.assertTrue(torch.equal(new.points, old.points), f"{dim}D")
-                self.assertTrue(torch.equal(new.velocities, old.velocities), f"{dim}D")
-                self.assertEqual(new.dt, old.dt)
+            for new, (points, velocities) in (
+                    (Euler().forward(q, dynamics), _resnet_forward(q, field, code, K)),
+                    (Euler().inverse(q, dynamics), _resnet_inverse(q, field, code, K))):
+                self.assertTrue(torch.equal(new.points, points), f"{dim}D")
+                self.assertTrue(torch.equal(new.velocities, velocities), f"{dim}D")
+                self.assertEqual(new.dt, 1.0 / K)
 
     def test_no_noise_to_apply_is_euler_bit_for_bit(self):
         # Euler–Maruyama without noise does no noise arithmetic at all.
@@ -315,7 +343,9 @@ class DynamicsContract(unittest.TestCase):
         self.assertEqual(Dynamics(_field(4), 4).resolution, 1)
 
     def test_registry(self):
-        self.assertEqual(set(INTEGRATORS), {"euler", "euler_maruyama", "heun", "reversible_heun"})
+        for name, cls in (("euler", Euler), ("euler_maruyama", EulerMaruyama), ("heun", Heun),
+                          ("reversible_heun", ReversibleHeun), ("identity", Identity)):
+            self.assertIsInstance(Registry.create("integrator", name), cls)
 
 
 if __name__ == "__main__":
