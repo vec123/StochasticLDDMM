@@ -7,8 +7,12 @@ Status (2026-09-26, branch `phase1-realization`): R0, R1 and R2 done in the
 now live INSIDE `resnet_flow/`. Still open:
 - R2: the `CohortBatchLoader` `shape_ids` fix, kept out of the refactor because it
   changes the `cohort_bidirectional` golden;
-- R3: `NoiseCfg` / `IntegratorCfg` and `ExperimentCfg.validate()`;
-- R4 in full;
+- R3: moving the older cross-field rules (dim, pose, freezing) from `assembly.py`
+  into `ExperimentCfg.validate()`. Done: `NoiseCfg`, `IntegratorCfg`,
+  `loss.objective`, `build_noise` / `build_integrator`, and `validate()` with the
+  stochastic rules. R lives in `integrator.substeps` (§5.1);
+- R4 in full. Until then `build()` refuses `noise.kind` other than `none`, because
+  the stepper would realise every step without a path;
 - R5: the `jacobian_determinants` fix and the noise diagnostics.
 
 Companion to [stochastic_resnet_lddmm_plan.md](stochastic_resnet_lddmm_plan.md). This plan

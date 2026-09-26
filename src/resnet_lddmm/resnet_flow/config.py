@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field as dataclass_field, replace as dataclass_replace
+from dataclasses import dataclass, field as dataclass_field, fields as dataclass_fields, replace as dataclass_replace
 from typing import Optional, List
 
 from src.core.config import reject_unknown_keys
@@ -68,6 +68,191 @@ class FieldCfg:
     # Simple equivariant contextual field (only if kind == "equivariant_contextual_simple")
     hidden_dim: int = 128                   # hidden dimension in MLP layers
     n_layers: int = 3                       # number of MLP layers
+
+
+def _check_choice(value, choices, what: str) -> None:
+    if value not in choices:
+        raise ValueError(f"unknown {what} {value!r}; expected one of {list(choices)}")
+
+
+def _reject_inapplicable(cfg, keys, prefix: str, why: str) -> None:
+    """Fail on any of ``keys`` set away from its default: a value the run would ignore.
+
+    By value, not by presence, so a dumped config.json -- dataclasses.asdict writes
+    every key, applicable or not -- loads back unchanged.
+    """
+    defaults = {f.name: f.default for f in dataclass_fields(cfg)}
+    changed = [k for k in keys if getattr(cfg, k) != defaults[k]]
+    if changed:
+        settings = ", ".join(f"{prefix}.{k}={getattr(cfg, k)!r}" for k in changed)
+        raise ValueError(f"{settings} would be ignored: {why}.")
+
+
+@dataclass
+class NoiseCfg:
+    """The Eulerian noise of the stochastic flow, and how training draws its paths.
+
+        dφ_t(x) = v_θ(t, φ_t(x); z) dt + Σ_l σ_l(φ_t(x)) ∘ dW_t^l
+
+    ``kind: none`` (the default) is the deterministic flow, exactly what runs without
+    this block. ``kind: kernel_grid`` puts a radial kernel on every node of a regular
+    grid over the centering domain, one field per node and axis
+    (noise_fields.KernelGridNoise), so J = C·D Brownian channels.
+
+    Every key but ``kind`` belongs to kernel_grid; under ``kind: none``, setting one
+    away from its default is an error, since nothing would read it.
+
+    Attributes:
+        kernel: radial profile, one of KERNELS
+        radius: kernel scale ρ (k = 1 − r²/(2ρ²) + ...), normalised units. Required.
+        spacing: grid spacing, normalised units. Required. At most about the radius,
+            or the pointwise noise variance ripples between nodes.
+        margin: how far the grid extends past the domain on every side. The variance
+            falls off at the grid's edge, and its gradient enters the Stratonovich
+            drift as a spurious inward pull; the margin keeps that edge away from
+            the data. None: 2·radius (see grid_margin).
+        amplitude: initial λ > 0, the noise scale. Required.
+        amplitudes: how many λ there are, one of AMPLITUDES
+        learn: train λ. Needs loss.objective: variational -- no term of the expected
+            loss rewards noise, so under it λ is only ever driven to 0.
+        seed: the path sampler's private seed. None: fall back to train.seed.
+        mc_samples: M, paths drawn per shape and step; the data term averages them
+        antithetic: draw the M paths as (W, −W) pairs; needs an even M
+        eval_policy: what eval() sees, one of EVAL_POLICIES: "zero" is the drift
+            alone (comparable across evaluations), "sample" a fresh path
+    """
+
+    kind: str = "none"                      # none | kernel_grid
+    kernel: str = "gaussian"
+    radius: Optional[float] = None
+    spacing: Optional[float] = None
+    margin: Optional[float] = None
+    amplitude: Optional[float] = None
+    amplitudes: str = "shared"
+    learn: bool = False
+    seed: Optional[int] = None
+    mc_samples: int = 1
+    antithetic: bool = False
+    eval_policy: str = "zero"
+
+    # Config names only, so this module stays importable without torch. Each is
+    # pinned to its implementation (the "noise" registry, noise_fields.KERNELS,
+    # AMPLITUDE_MODES, sampler.POLICIES) by tests/test_stochastic_config.py.
+    KINDS = ("none", "kernel_grid")
+    KERNELS = ("gaussian", "matern32", "matern52", "cubic_bspline")
+    AMPLITUDES = ("shared", "per_direction", "per_centre", "per_channel")
+    EVAL_POLICIES = ("zero", "sample")
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "NoiseCfg":
+        reject_unknown_keys(d, {f.name for f in dataclass_fields(cls)}, what="noise")
+        return cls(**d)
+
+    def __post_init__(self):
+        _check_choice(self.kind, self.KINDS, "noise.kind")
+        if self.kind == "none":
+            _reject_inapplicable(self, [f.name for f in dataclass_fields(self) if f.name != "kind"],
+                                 "noise", "noise.kind is 'none', so there is no noise field "
+                                 "and no path to draw; set noise.kind: kernel_grid, or "
+                                 "remove the block's other keys")
+            return
+
+        _check_choice(self.kernel, self.KERNELS, "noise.kernel")
+        _check_choice(self.amplitudes, self.AMPLITUDES, "noise.amplitudes")
+        _check_choice(self.eval_policy, self.EVAL_POLICIES, "noise.eval_policy")
+        missing = [k for k in ("radius", "spacing", "amplitude") if getattr(self, k) is None]
+        if missing:
+            raise ValueError(
+                f"noise.kind={self.kind!r} needs {', '.join(missing)}: the kernel's "
+                f"length scale (radius), the grid spacing (at most about the radius) "
+                f"and the initial noise scale λ (amplitude), all in normalised units."
+            )
+        # float() because YAML reads 1e-2 (no dot) as a string.
+        for key in ("radius", "spacing", "amplitude"):
+            setattr(self, key, float(getattr(self, key)))
+            if not getattr(self, key) > 0:
+                raise ValueError(f"noise.{key} must be > 0, got {getattr(self, key)}")
+        if self.margin is not None:
+            self.margin = float(self.margin)
+            if self.margin < 0:
+                raise ValueError(f"noise.margin must be >= 0, got {self.margin}")
+        if self.mc_samples < 1:
+            raise ValueError(f"noise.mc_samples must be >= 1, got {self.mc_samples}")
+        if self.antithetic and self.mc_samples % 2:
+            raise ValueError(
+                f"noise.antithetic draws the paths as (W, -W) pairs, so mc_samples "
+                f"must be even; got {self.mc_samples}."
+            )
+
+    @property
+    def grid_margin(self) -> float:
+        """The margin the grid is built with: ``margin``, or 2·radius when unset."""
+        return 2.0 * self.radius if self.margin is None else self.margin
+
+
+@dataclass
+class IntegratorCfg:
+    """How the flow's SDE is discretised, forwards and inversely (resnet_flow.integrators).
+
+    Attributes:
+        kind: one of KINDS. euler is the deterministic ResNet step, exactly the flow
+            without this block; euler_maruyama, heun (the stochastic trapezoid) and
+            reversible_heun (torchsde) also apply noise. Freezing the flow is
+            ``freeze_flow_at_identity: true``, not a kind.
+        substeps: R, Brownian increments per drift block; the stepping schemes take
+            one substep of dt/R per increment. It refines the noise only: without
+            noise there is no path, and the drift steps once per block.
+        inverse_iterations: euler, euler_maruyama -- fixed-point iterations of each
+            inverse substep; 2 is the predictor-corrector the flow always had.
+        stratonovich: euler_maruyama -- add the Itô correction, so it solves the
+            same Stratonovich model as every other kind; false solves the Itô SDE.
+        adjoint: reversible_heun -- backpropagate with torchsde's reversible adjoint
+            (memory O(K) instead of O(K·R)).
+    """
+
+    kind: str = "euler"                     # euler | euler_maruyama | heun | reversible_heun
+    substeps: int = 1
+    inverse_iterations: int = 2
+    stratonovich: bool = True
+    adjoint: bool = False
+
+    KINDS = ("euler", "euler_maruyama", "heun", "reversible_heun")
+    # The constructor options each kind reads. Any other option set away from its
+    # default would be ignored, and is rejected.
+    OPTIONS = {"euler": ("inverse_iterations",),
+               "euler_maruyama": ("inverse_iterations", "stratonovich"),
+               "heun": (),
+               "reversible_heun": ("adjoint",)}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "IntegratorCfg":
+        reject_unknown_keys(d, {f.name for f in dataclass_fields(cls)}, what="integrator")
+        return cls(**d)
+
+    def __post_init__(self):
+        if self.kind == "identity":
+            raise ValueError(
+                "integrator.kind='identity' is spelled freeze_flow_at_identity: true, "
+                "which also checks that a pose is left to train."
+            )
+        _check_choice(self.kind, self.KINDS, "integrator.kind")
+        if self.substeps < 1:
+            raise ValueError(f"integrator.substeps must be >= 1, got {self.substeps}")
+        if self.inverse_iterations < 1:
+            raise ValueError(
+                f"integrator.inverse_iterations must be >= 1, got {self.inverse_iterations}"
+            )
+        reads = self.OPTIONS[self.kind]
+        _reject_inapplicable(
+            self, [k for k in ("inverse_iterations", "stratonovich", "adjoint") if k not in reads],
+            "integrator", f"integrator.kind={self.kind!r} takes "
+                          f"{', '.join(reads) or 'no option'} besides substeps",
+        )
+
+    @property
+    def options(self) -> dict:
+        """This kind's constructor kwargs."""
+        return {k: getattr(self, k) for k in self.OPTIONS[self.kind]}
 
 
 @dataclass
@@ -304,6 +489,13 @@ class LossCfg:
     # Each entry: {kind: <registry name>, weight: float, name: <metric key>, kwargs: {}}
     # Adding a loss is an entry here plus a registry line -- never a stepper edit.
     terms: List[dict] = dataclass_field(default_factory=list)
+    # What training minimises over the noise. "expected": E_W[loss] over Brownian
+    # paths, which is the plain loss for a deterministic flow. "variational": the
+    # ELBO of a cohort model with per-shape path controls, the only objective that
+    # can learn noise.amplitude (docs/stochastic_resnet_lddmm_plan.md, Phase 7).
+    objective: str = "expected"             # expected | variational
+
+    OBJECTIVES = ("expected", "variational")
 
     def resolve_subsample_count(self, n_source: int) -> int:
         """Resolve subsample_M to absolute point count given source size.
@@ -424,6 +616,8 @@ class ExperimentCfg:
     # only read when loss.landmark_weight > 0. See landmarks.py.
     landmarks: Optional[str] = None
     field: FieldCfg = dataclass_field(default_factory=FieldCfg)
+    noise: NoiseCfg = dataclass_field(default_factory=NoiseCfg)
+    integrator: IntegratorCfg = dataclass_field(default_factory=IntegratorCfg)
     code: CodeCfg = dataclass_field(default_factory=CodeCfg)
     loss: LossCfg = dataclass_field(default_factory=LossCfg)
     augmentation: AugmentationCfg = dataclass_field(default_factory=AugmentationCfg)
@@ -453,9 +647,9 @@ class ExperimentCfg:
         Handles nested config for encoder_config and graph_spec.
         """
         reject_unknown_keys(d, {
-            "source", "target", "output_dir", "landmarks", "field", "code", "loss",
-            "augmentation", "train", "init", "centering", "dtype", "dim", "use_pose",
-            "use_encoder_pose", "freeze_flow_at_identity", "pose_application",
+            "source", "target", "output_dir", "landmarks", "field", "noise", "integrator",
+            "code", "loss", "augmentation", "train", "init", "centering", "dtype", "dim",
+            "use_pose", "use_encoder_pose", "freeze_flow_at_identity", "pose_application",
         })
 
         # Two spellings of one flag. Conflicting values are a mistake worth naming
@@ -472,6 +666,8 @@ class ExperimentCfg:
         use_pose = bool(use_pose if use_pose is not None else (use_encoder_pose or False))
 
         field_cfg = FieldCfg(**d.get("field", {})) if "field" in d else FieldCfg()
+        noise_cfg = NoiseCfg.from_dict(d.get("noise") or {})
+        integrator_cfg = IntegratorCfg.from_dict(d.get("integrator") or {})
         loss_cfg = LossCfg(**d.get("loss", {})) if "loss" in d else LossCfg()
         augmentation_cfg = AugmentationCfg(**d.get("augmentation", {})) if "augmentation" in d else AugmentationCfg()
         train_cfg = TrainCfg(**d.get("train", {})) if "train" in d else TrainCfg()
@@ -506,12 +702,14 @@ class ExperimentCfg:
         code_dict = d.get("code", {})
         code_cfg = _parse_code_config(code_dict)
 
-        return cls(
+        cfg = cls(
             source=d["source"],
             target=d["target"],
             output_dir=d["output_dir"],
             landmarks=d.get("landmarks"),
             field=field_cfg,
+            noise=noise_cfg,
+            integrator=integrator_cfg,
             code=code_cfg,
             loss=loss_cfg,
             augmentation=augmentation_cfg,
@@ -524,6 +722,60 @@ class ExperimentCfg:
             freeze_flow_at_identity=d.get("freeze_flow_at_identity", False),
             pose_application=pose_application,
         )
+        cfg.validate()
+        return cfg
+
+    def validate(self) -> None:
+        """The rules between noise, integrator, freezing and objective.
+
+        Rules inside one block live in that block (NoiseCfg, IntegratorCfg). Called
+        by from_dict and again by assembly.build, so a config built directly is
+        checked too. The older cross-field rules (dim, pose, freezing) are still
+        assembly._validate_dim, _validate_pose_config and build.
+
+        Raises:
+            ValueError: naming the inconsistency
+            NotImplementedError: loss.objective 'variational' (plan Phase 7)
+        """
+        noisy = self.noise.kind != "none"
+        _check_choice(self.loss.objective, LossCfg.OBJECTIVES, "loss.objective")
+
+        if self.freeze_flow_at_identity and noisy:
+            raise ValueError(
+                f"freeze_flow_at_identity holds the flow at the identity map, which "
+                f"ignores noise.kind={self.noise.kind!r}. Set noise.kind: none."
+            )
+        if self.freeze_flow_at_identity and self.integrator != IntegratorCfg():
+            raise ValueError(
+                "freeze_flow_at_identity replaces the integrator with the identity map, "
+                "so the integrator block would be ignored. Remove it."
+            )
+        if noisy and self.integrator.kind == "euler":
+            raise ValueError(
+                f"integrator.kind='euler' is the deterministic ResNet step and cannot "
+                f"apply noise.kind={self.noise.kind!r}. Use euler_maruyama, heun or "
+                f"reversible_heun (heun and reversible_heun solve the Stratonovich "
+                f"model directly; euler_maruyama adds the Itô correction to do so)."
+            )
+        if not noisy and self.integrator.substeps != 1:
+            raise ValueError(
+                f"integrator.substeps={self.integrator.substeps} splits each drift block "
+                f"into Brownian increments, but noise.kind is 'none': there is no path, "
+                f"and the drift steps once per block regardless. Set substeps: 1."
+            )
+        if self.noise.learn and self.loss.objective != "variational":
+            raise ValueError(
+                f"noise.learn=true needs loss.objective: variational. Under "
+                f"objective {self.loss.objective!r} no term rewards noise, so training "
+                f"only ever drives λ to 0. Set noise.learn: false to fit the drift "
+                f"under a fixed λ."
+            )
+        if self.loss.objective == "variational":
+            raise NotImplementedError(
+                "loss.objective='variational' (per-shape path controls with a Girsanov "
+                "KL) is not implemented yet; see docs/stochastic_resnet_lddmm_plan.md, "
+                "Phase 7."
+            )
 
 
 def _parse_code_config(code_dict: dict) -> CodeCfg:

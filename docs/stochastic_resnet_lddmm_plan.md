@@ -378,9 +378,10 @@ Tests:
 
 Objective: `E_W[ D(φ^W · T, S) / (2σ²) ] + kinetic`, estimated by Monte Carlo.
 
-1. **Config.** Add a top-level `noise:` block (`NoiseCfg`, see §6) with validation, and
-   accept it in `ExperimentCfg.from_dict`. The runner builds the noise field, noise step
-   and sampler.
+1. **Config.** **Done**, as built in §6: `noise:` and `integrator:` blocks,
+   `loss.objective`, `assembly.build_noise` / `build_integrator`, and the rules in
+   `NoiseCfg` / `IntegratorCfg` / `ExperimentCfg.validate()`. Tested in
+   `tests/test_stochastic_config.py`. The sampler is built with item 2.
 2. **Stepper.** Steppers own a `PathSampler`. In `_values`:
    `path = sampler.sample(flow.path_spec(B·M))`, then `phi = flow.realize(code⊗M, path)`.
    `stepper.train()` / `eval()` switch the sampler's policy (four-method protocol).
@@ -512,26 +513,34 @@ The integrators do not change: a control is just a shifted path.
 
 ## 6. Config sketch
 
+As built in `config.py` (`NoiseCfg`, `IntegratorCfg`, `LossCfg.objective`). Under
+`noise.kind: none`, or for an integrator kind that doesn't read it, a key set away
+from its default is an error.
+
 ```yaml
 noise:
   kind: none              # none | kernel_grid
-  kernel: gaussian        # gaussian | cubic_bspline | matern32 | matern52
-  spacing: 0.1            # centre spacing, normalised units
-  margin: 0.2             # grid extends this far past the centering domain
-  radius: 0.15            # kernel scale; keep spacing <= ~radius for a stationary variance
-  amplitude: 0.02         # initial λ
-  amplitudes: shared      # shared | per_direction | per_centre
-  learn: false            # true only with objective: variational (Phase 7)
-  lr: 1.0e-3
-  substeps: 2             # S: Heun substeps of the frozen field
-  resolution: 1           # R: Brownian increments per drift step
+  kernel: gaussian        # gaussian | matern32 | matern52 | cubic_bspline
+  radius: 0.15            # kernel scale ρ, normalised units (required)
+  spacing: 0.1            # centre spacing; keep <= ~radius for a stationary variance (required)
+  margin: null            # grid extends this far past the centering domain; null = 2·radius
+  amplitude: 0.02         # initial λ (required)
+  amplitudes: shared      # shared | per_direction | per_centre | per_channel
+  learn: false            # true only with loss.objective: variational (Phase 7)
+  seed: null              # path sampler seed; null = train.seed
   mc_samples: 1
-  antithetic: false
-  eval_policy: drift_only # drift_only | sample
-  seed: null
+  antithetic: false       # (W, −W) pairs; needs an even mc_samples
+  eval_policy: zero       # zero (the drift alone) | sample
+
+integrator:
+  kind: euler             # euler | euler_maruyama | heun | reversible_heun; euler takes no noise
+  substeps: 1             # R: Brownian increments per drift block; > 1 needs noise
+  inverse_iterations: 2   # euler, euler_maruyama
+  stratonovich: true      # euler_maruyama
+  adjoint: false          # reversible_heun
 
 loss:
-  objective: expected     # expected (Phase 4) | variational (Phase 7)
+  objective: expected     # expected (Phase 4) | variational (Phase 7, not implemented)
 
 control:                  # Phase 7
   kind: none              # none | auto_decoder | encoder

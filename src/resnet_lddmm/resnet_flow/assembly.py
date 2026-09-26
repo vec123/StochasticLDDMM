@@ -1,8 +1,9 @@
 """Assembly: config -> components. The ONE place Registry.create is called.
 
-config -> field, conditioning, flow -> shapes (data.py) -> losses, code source,
-optimizer -> Registration stepper. runner.run drives what this builds; apply
-calls build_flow and build_code_source to rebuild a trained model.
+config -> conditioning, field, noise, integrator -> flow -> shapes (data.py) ->
+losses, code source, optimizer -> Registration stepper. runner.run drives what
+this builds; apply calls build_flow and build_code_source to rebuild a trained
+model.
 """
 
 import dataclasses
@@ -18,14 +19,14 @@ from src.resnet_lddmm.learning.losses.composer import LossComposer, LossTerm
 from src.resnet_lddmm.learning.registry import Registry
 from src.resnet_lddmm.resnet_flow import registrations  # side effect: registers all components
 from src.resnet_lddmm.resnet_flow.codes import SELF_POSING_KINDS
-from src.resnet_lddmm.resnet_flow.config import ExperimentCfg
+from src.resnet_lddmm.resnet_flow.config import CENTERING_DOMAINS, ExperimentCfg
 from src.resnet_lddmm.resnet_flow.data import load_cohort, load_pair, spatial_dim
 from src.resnet_lddmm.resnet_flow.field_weights import resolve_point_weight_field
 from src.resnet_lddmm.resnet_flow.flow import Flow
-from src.resnet_lddmm.resnet_flow.integrators import Euler, Identity
 from src.resnet_lddmm.resnet_flow.io import export_shape
 from src.resnet_lddmm.resnet_flow.landmarks import build_landmark_term_kwargs
 from src.resnet_lddmm.resnet_flow.losses import BidirectionalMappingError, UnidirectionalMappingError
+from src.resnet_lddmm.resnet_flow.noise_fields import make_kernel
 from src.resnet_lddmm.resnet_flow.poses import TRANSLATING_KINDS
 from src.resnet_lddmm.resnet_flow.registration.stepper import Registration
 
@@ -278,6 +279,51 @@ def build_field(cfg, conditioning):
     )
 
 
+def build_noise(cfg):
+    """cfg.noise -> the flow's NoiseField σ; NoNoise for kind "none".
+
+    The grid covers the domain joint_normalize puts the shapes in (cfg.centering),
+    in cfg.dim dimensions, plus the margin on every side.
+
+    Args:
+        cfg: ExperimentCfg
+
+    Returns:
+        NoiseField instance
+    """
+    noise_cfg = cfg.noise
+    if noise_cfg.kind == "none":
+        return Registry.create("noise", "none")
+    noise = Registry.create(
+        "noise", noise_cfg.kind,
+        kernel=make_kernel(noise_cfg.kernel, noise_cfg.radius),
+        spatial_dim=spatial_dim(cfg),
+        spacing=noise_cfg.spacing,
+        domain=CENTERING_DOMAINS[cfg.centering],
+        margin=noise_cfg.grid_margin,
+        amplitude=noise_cfg.amplitude,
+        amplitudes=noise_cfg.amplitudes,
+        learn=noise_cfg.learn,
+    )
+    print(f"[noise] {noise_cfg.kind}: {noise.num_centres} centres, "
+          f"J = {noise.channels} Brownian channels")
+    return noise
+
+
+def build_integrator(cfg):
+    """cfg.integrator -> the Integrator; Identity when the config freezes the flow.
+
+    Args:
+        cfg: ExperimentCfg
+
+    Returns:
+        Integrator instance
+    """
+    if getattr(cfg, "freeze_flow_at_identity", False):
+        return Registry.create("integrator", "identity")
+    return Registry.create("integrator", cfg.integrator.kind, **cfg.integrator.options)
+
+
 def build_flow(cfg):
     """cfg -> the flow module, freshly initialised.
 
@@ -291,13 +337,15 @@ def build_flow(cfg):
         cfg: ExperimentCfg
 
     Returns:
-        Flow; with the Identity integrator when the config freezes it
+        Flow: drift field, noise field and integrator (Identity when the config
+        freezes the flow)
     """
-    frozen = getattr(cfg, "freeze_flow_at_identity", False)
     return Flow(
         field=build_field(cfg, build_conditioning(cfg)),
-        integrator=Identity() if frozen else Euler(),
+        integrator=build_integrator(cfg),
+        noise=build_noise(cfg),
         num_steps=cfg.field.num_steps,
+        substeps=cfg.integrator.substeps,
     )
 
 
@@ -585,6 +633,7 @@ def build(cfg: ExperimentCfg):
     """
     set_default_dtype(cfg)
     _validate_dim(cfg)
+    cfg.validate()
 
     seed_everything(cfg.train.seed)
     os.makedirs(cfg.output_dir, exist_ok=True)
@@ -643,9 +692,20 @@ def build(cfg: ExperimentCfg):
                 "its cost terms are constant and 'pre' changes nothing."
             )
 
-    # Conditioning + field + integrators, and the identity wrap when the config
-    # freezes the flow. Shared verbatim with apply, which rebuilds this same module
-    # to load a checkpoint into.
+    # The flow builds with noise, but the stepper does not draw Brownian paths yet:
+    # it realises every step with path=None, so a noisy config would train the
+    # drift alone while reading as stochastic. Lifted once the stepper owns a
+    # PathSampler.
+    if cfg.noise.kind != "none":
+        raise NotImplementedError(
+            f"noise.kind={cfg.noise.kind!r} builds, but training does not sample "
+            f"Brownian paths yet, so it would fit the drift alone. Train with "
+            f"noise.kind: none for now; the integrator block already applies."
+        )
+
+    # Conditioning + field, noise and integrator (Identity when the config freezes
+    # the flow). Shared verbatim with apply, which rebuilds this same module to load
+    # a checkpoint into.
     flow = build_flow(cfg)
 
     # Registry.create: data term and isometry loss (shared)

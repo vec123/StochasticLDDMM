@@ -32,19 +32,24 @@ class Flow(nn.Module):
     """
 
     def __init__(self, field: VelocityField, integrator: Optional[Integrator] = None,
-                 noise: Optional[NoiseField] = None, num_steps: int = 10):
+                 noise: Optional[NoiseField] = None, num_steps: int = 10, substeps: int = 1):
         """
         Args:
             field: the drift network; maps positions to velocities
             integrator: forward and inverse scheme; Euler (the ResNet step) by default
             noise: the noise field; NoNoise by default
             num_steps: K, drift blocks over [0, 1]
+            substeps: R, Brownian increments per drift block in the paths this flow
+                asks for (path_spec)
         """
         super().__init__()
+        if substeps < 1:
+            raise ValueError(f"substeps must be >= 1, got {substeps}")
         self.field = field
         self.noise = NoNoise() if noise is None else noise
         self.integrator = Euler() if integrator is None else integrator
         self.num_steps = num_steps
+        self.substeps = substeps
 
     @property
     def spatial_dim(self) -> int:
@@ -56,9 +61,9 @@ class Flow(nn.Module):
         """True when the flow is held at the identity map (pose-only training)."""
         return isinstance(self.integrator, Identity)
 
-    def path_spec(self, batch: int, substeps: int = 1) -> PathSpec:
-        """The shape of a Brownian path for ``batch`` shapes under this flow."""
-        return PathSpec(steps=self.num_steps, resolution=substeps, batch=batch,
+    def path_spec(self, batch: int) -> PathSpec:
+        """The shape of a Brownian path for ``batch`` shapes under this flow: [K, R, B, J]."""
+        return PathSpec(steps=self.num_steps, resolution=self.substeps, batch=batch,
                         channels=self.noise.channels)
 
     def realize(self, code: Optional[Tensor] = None,
