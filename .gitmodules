@@ -1,0 +1,3 @@
+[submodule "code_examples/stochlandyn"]
+	path = code_examples/stochlandyn
+	url = https://bitbucket.org/stefansommer/stochlandyn.git
