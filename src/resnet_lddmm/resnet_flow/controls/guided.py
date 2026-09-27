@@ -49,17 +49,32 @@ hold with σ replaced by Pσ, the noise as the likelihood sees it.
 Stability: u is evaluated at each substep's start t, where 1 − t >= h, so the
 feedback gain times the substep stays below 1 even for a tiny σ_obs.
 
+Narrowed increments. Given x and S the same approximation also says how far the
+next increment's posterior narrows: its covariance is h(I − M),
+M = h σᵀ[(1 − t)G + σ_obs² I]⁻¹σ, not the prior's h·I. A control that only shifts
+the increment keeps h·I, and the extra spread of the last substeps lands on the
+landmarks as misfit: a gap that grows with the noise and shrinks only with finer
+substeps. Narrowed, each step is the exact posterior of a linear-Gaussian step at
+any step size. On the hands it took 16 nats per shape off the bound at twice the
+fitted noise variance, and finer substeps no longer changed it. In the channel form
+M = h A⁻¹σᵀσ with A the J×J matrix above, and the control returns its rate with the
+Cholesky factor of I − M (integrators.dynamics.Steering). With more channels than
+coordinates (J > N·D, the per-centre modes) that J×J factor would cost more than
+the step, and the increments keep the prior's spread.
+
 Cost, per step: at bind time the drift's path from the template, without gradients.
 Without a code it is the same for every shape and kept for ``refresh_every`` binds
 (control.refresh_every): it is an approximation already, so a path a few optimizer
 steps old still gives a valid bound. Per substep and path: σ at its points, the
-Gram of the smaller form and its Cholesky factor.
+Gram of the smaller form and its Cholesky factor, and in the channel form the
+factor of I − M.
 """
 
 import torch
 
 from src.resnet_lddmm.resnet_flow.controls.base import copies
 from src.resnet_lddmm.resnet_flow.controls.open_loop import OpenLoopControl
+from src.resnet_lddmm.resnet_flow.integrators.dynamics import Steering
 from src.resnet_lddmm.resnet_flow.losses.quotient import QUOTIENTS, orbit_basis, project_out
 
 
@@ -118,15 +133,18 @@ class GuidedControl(OpenLoopControl):
             sigma = _seen(noise.coefficients(q), basis, m, B)      # P σ(q), [m·B, N·D, J]
             remaining = 1.0 - (k + s) / K
             if channel_form:
-                gram = remaining * sigma.mT @ sigma + variance * eye
-                u = torch.cholesky_solve(sigma.mT @ residual, torch.linalg.cholesky(gram))
+                gram = sigma.mT @ sigma
+                factor = torch.linalg.cholesky(remaining * gram + variance * eye)
+                u = torch.cholesky_solve(sigma.mT @ residual, factor).squeeze(-1)
+                shrink = grid.fraction(k, r) / K * torch.cholesky_solve(gram, factor)   # M
+                spread = torch.linalg.cholesky(eye - 0.5 * (shrink + shrink.mT))
             else:
                 gram = remaining * sigma @ sigma.mT + variance * eye
-                u = sigma.mT @ torch.cholesky_solve(residual, torch.linalg.cholesky(gram))
-            u = u.squeeze(-1)                                       # [m·B, J]
-            if table is None:
-                return u
-            return (u.view(m, B, -1) + table[:, k]).view(m * B, -1)
+                u = (sigma.mT @ torch.cholesky_solve(residual, torch.linalg.cholesky(gram))).squeeze(-1)
+                spread = None
+            if table is not None:
+                u = (u.view(m, B, -1) + table[:, k]).view(m * B, -1)
+            return Steering(u, spread)                              # u [m·B, J]
 
         return control
 

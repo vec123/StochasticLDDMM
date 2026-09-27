@@ -1,6 +1,8 @@
 """Trajectory: integrated path with points, velocities, and derived quantities."""
 
 from dataclasses import dataclass
+from typing import Optional
+
 from torch import Tensor
 
 
@@ -27,6 +29,11 @@ class Trajectory:
 
     dt: float
     """Integrator step size (typically 1/K). Single source of truth for all scaling."""
+
+    control_energy: Optional[Tensor] = None
+    """[B] — the KL of the controlled path law to the prior, per shape: ½ ∫ |u|² dt
+    (Girsanov), plus the narrowed increments' spread term (integrators.dynamics).
+    None when the realisation had no control."""
 
     @property
     def end(self) -> Tensor:
