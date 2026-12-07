@@ -5,14 +5,18 @@ Status (2026-09-26, branch `phase1-realization`): R0, R1 and R2 done in the
 `assembly.py` / `data.py` / `runner.py` (R3), the `callbacks/` package and
 `losses/regularizers.py` (R5). Unlike this proposal, `noise_fields/` and `integrators/`
 now live INSIDE `resnet_flow/`. Still open:
-- R2: the `CohortBatchLoader` `shape_ids` fix, kept out of the refactor because it
-  changes the `cohort_bidirectional` golden;
 - R3: moving the older cross-field rules (dim, pose, freezing) from `assembly.py`
   into `ExperimentCfg.validate()`. Done: `NoiseCfg`, `IntegratorCfg`,
   `loss.objective`, `build_noise` / `build_integrator`, and `validate()` with the
   stochastic rules. R lives in `integrator.substeps` (§5.1);
-- R4 in full. Until then `build()` refuses `noise.kind` other than `none`, because
-  the stepper would realise every step without a path;
+- R4: done are the stepper-owned `PathSampler`, train/eval policies and Monte Carlo
+  (a loop over paths, not the B·M `expand` of §3, so callbacks keep one row per
+  shape), the noise and control optimizer groups, and the checkpoint parts
+  `flow | noise | codes | controls | optimizer | sampler` (`init.parts` defaults to
+  every part the checkpoint carries). Open: `drift_only()` for the equivariance terms
+  (the method exists; the 3D terms do not use it yet);
+- R2 is complete: the `shape_ids` fix landed with a re-captured `cohort_bidirectional`
+  golden;
 - R5: the `jacobian_determinants` fix and the noise diagnostics.
 
 Companion to [stochastic_resnet_lddmm_plan.md](stochastic_resnet_lddmm_plan.md). This plan
@@ -86,6 +90,7 @@ src/resnet_lddmm/resnet_flow/
     regularizers.py    kinetic, IsometryLoss (moved), later control_kl
     mapping_error.py   returns a MappingResult instead of storing last_* attributes
     terms.py           LossContext terms (unchanged interface)
+    field_weights.py   per-vertex weights for the field-weighted chamfer (moved)
   registration/
     stepper.py         ONE Registration stepper (pair and cohort), owns the PathSampler
     full_resolution.py
@@ -94,7 +99,7 @@ src/resnet_lddmm/resnet_flow/
   runner.py            run(): assembly + callbacks + orchestrator, nothing else
   config.py            + NoiseCfg, IntegratorCfg; ExperimentCfg.validate() owns ALL cross-field rules
   callbacks/           export.py, diagnostics.py, logging.py, gradients.py, pose.py, encoder.py
-  apply/ generate.py io.py diagnostics.py landmarks.py field_weights.py checkpoint.py
+  apply/ generate.py io.py diagnostics.py landmarks.py checkpoint.py
 ```
 
 ### Key interfaces
@@ -198,7 +203,7 @@ says otherwise.
   `_validate_pose_config` and the pose/freeze checks inside `build()`, plus the new ones:
   - `euler` + noise is an error;
   - `freeze_flow_at_identity` + noise is an error;
-  - `noise.learn` requires `objective: variational`.
+  - `noise.learn` requires `objective: stochastic_lddmm`.
 - Split `runner.py` into `assembly.py`, `data.py` and `runner.py`. The noise grid takes
   its domain from `centering` and `dim`.
 
@@ -231,7 +236,7 @@ says otherwise.
 
 **Exit:** goldens bit-identical; meaningful `det_min`.
 
-Plan Phases 5 (apply ensembles) and 7 (variational cohort) then build on R4 unchanged.
+Plan Phases 5 (apply ensembles) and 7 (stochastic LDDMM cohort) then build on R4 unchanged.
 
 ---
 
