@@ -46,7 +46,9 @@ def load_yaml(path) -> Dict[str, Any]:
     if not path.exists():
         raise FileNotFoundError(f"Config file not found: {path}")
 
-    with open(path, "r") as f:
+    # YAML is UTF-8 by spec; the platform default (cp1252 on Windows) would
+    # misread, or fail on, any non-ASCII character -- even one in a comment.
+    with open(path, "r", encoding="utf-8") as f:
         data = yaml.safe_load(f)
 
     if data is None:

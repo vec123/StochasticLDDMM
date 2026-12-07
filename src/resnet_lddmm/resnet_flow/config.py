@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field as dataclass_field, fields as dataclass_fields, replace as dataclass_replace
 from typing import Optional, List
 
@@ -112,10 +113,33 @@ class NoiseCfg:
             drift as a spurious inward pull; the margin keeps that edge away from
             the data. None: 2·radius (see grid_margin).
         amplitude: initial λ > 0, the noise scale. Required.
-        amplitudes: how many λ there are, one of AMPLITUDES
-        learn: train λ. Needs loss.objective: variational -- no term of the expected
-            loss rewards noise, so under it λ is only ever driven to 0.
-        seed: the path sampler's private seed. None: fall back to train.seed.
+        amplitudes: how many amplitudes there are, one of AMPLITUDES: one shared λ,
+            one per axis, one per centre (WHERE the shapes vary), one per centre
+            and axis (anisotropy along the coordinate axes only), or a full
+            factor per centre, "per_centre_matrix" (where AND in which direction:
+            each centre's noise is an ellipse of any orientation). Those give every
+            centre its own channels, so landmarks further apart than a few radii
+            vary independently; "mixing" has ``channels`` channels shared by all
+            centres, each a smooth field over the whole grid, so distant landmarks
+            can vary together
+        channels: J, the number of shared channels of amplitudes: mixing, at least
+            cfg.dim; required by it and by nothing else. Keep it near the number of
+            landmark coordinates N·D: the guided control assumes the noise reaches
+            every residual direction, and on the hands (N·D = 112) J = 16 made it
+            overshoot and training diverge from step 0, while J = 64 trained
+        learn: train the amplitudes. Needs loss.objective: stochastic_lddmm -- no term of
+            the expected loss rewards noise, so under it λ is only ever driven to 0.
+        lr: learning rate of the amplitudes; None: train.lr. Needs learn.
+        smoothness: weight of a neighbour prior on per-centre amplitudes,
+            Σ |θ_c − θ_c'|² over adjacent grid nodes (KernelGridNoise.smoothness).
+            It lets nodes the data do not reach follow their neighbours. Needs
+            learn and a per-centre mode; 0 = off.
+        entropy: weight of the entropy loss −∫_Ω log det σ(x)σ(x)ᵀ dx, which
+            rewards noise (KernelNoise.entropy). Ω is the band within one kernel
+            radius of the shapes' landmarks: where no shape goes nothing opposes the
+            term, and the noise there would grow without bound. Needs learn; 0 = off.
+        seed: the path sampler's private seed, and the seed of the mixing mode's
+            initial M. None: fall back to train.seed.
         mc_samples: M, paths drawn per shape and step; the data term averages them
         antithetic: draw the M paths as (W, −W) pairs; needs an even M
         eval_policy: what eval() sees, one of EVAL_POLICIES: "zero" is the drift
@@ -129,7 +153,11 @@ class NoiseCfg:
     margin: Optional[float] = None
     amplitude: Optional[float] = None
     amplitudes: str = "shared"
+    channels: Optional[int] = None
     learn: bool = False
+    lr: Optional[float] = None
+    smoothness: float = 0.0
+    entropy: float = 0.0
     seed: Optional[int] = None
     mc_samples: int = 1
     antithetic: bool = False
@@ -140,7 +168,9 @@ class NoiseCfg:
     # AMPLITUDE_MODES, sampler.POLICIES) by tests/test_stochastic_config.py.
     KINDS = ("none", "kernel_grid")
     KERNELS = ("gaussian", "matern32", "matern52", "cubic_bspline")
-    AMPLITUDES = ("shared", "per_direction", "per_centre", "per_channel")
+    AMPLITUDES = ("shared", "per_direction", "per_centre", "per_channel", "per_centre_matrix",
+                  "mixing")
+    SPATIAL = ("per_centre", "per_channel", "per_centre_matrix", "mixing")
     EVAL_POLICIES = ("zero", "sample")
 
     @classmethod
@@ -165,7 +195,7 @@ class NoiseCfg:
             raise ValueError(
                 f"noise.kind={self.kind!r} needs {', '.join(missing)}: the kernel's "
                 f"length scale (radius), the grid spacing (at most about the radius) "
-                f"and the initial noise scale λ (amplitude), all in normalised units."
+                f"and the initial noise scale lambda (amplitude), all in normalised units."
             )
         # float() because YAML reads 1e-2 (no dot) as a string.
         for key in ("radius", "spacing", "amplitude"):
@@ -176,8 +206,39 @@ class NoiseCfg:
             self.margin = float(self.margin)
             if self.margin < 0:
                 raise ValueError(f"noise.margin must be >= 0, got {self.margin}")
+        if (self.amplitudes == "mixing") != (self.channels is not None):
+            raise ValueError(
+                f"noise.channels is the number of shared channels of amplitudes: mixing, "
+                f"and belongs to it alone; got channels={self.channels!r} with "
+                f"amplitudes={self.amplitudes!r}"
+            )
+        if self.channels is not None and not (isinstance(self.channels, int)
+                                              and self.channels >= 1):
+            raise ValueError(f"noise.channels must be an integer >= 1, got {self.channels!r}")
         if self.mc_samples < 1:
             raise ValueError(f"noise.mc_samples must be >= 1, got {self.mc_samples}")
+        if self.lr is not None:
+            self.lr = float(self.lr)
+            if not self.lr > 0:
+                raise ValueError(f"noise.lr must be > 0, got {self.lr}")
+            if not self.learn:
+                raise ValueError("noise.lr would be ignored: the amplitudes are fixed "
+                                 "unless noise.learn is true")
+        self.smoothness = float(self.smoothness)
+        if self.smoothness < 0:
+            raise ValueError(f"noise.smoothness must be >= 0, got {self.smoothness}")
+        if self.smoothness and not (self.learn and self.amplitudes in self.SPATIAL):
+            raise ValueError(
+                f"noise.smoothness would be ignored: it acts on amplitudes learned per "
+                f"centre (noise.learn: true, amplitudes one of {list(self.SPATIAL)}), "
+                f"not on learn={self.learn}, amplitudes={self.amplitudes!r}"
+            )
+        self.entropy = float(self.entropy)
+        if self.entropy < 0:
+            raise ValueError(f"noise.entropy must be >= 0, got {self.entropy}")
+        if self.entropy and not self.learn:
+            raise ValueError("noise.entropy would be ignored: it acts on the amplitudes, "
+                             "which are fixed unless noise.learn is true")
         if self.antithetic and self.mc_samples % 2:
             raise ValueError(
                 f"noise.antithetic draws the paths as (W, -W) pairs, so mc_samples "
@@ -202,6 +263,14 @@ class IntegratorCfg:
         substeps: R, Brownian increments per drift block; the stepping schemes take
             one substep of dt/R per increment. It refines the noise only: without
             noise there is no path, and the drift steps once per block.
+        last_substeps: the last drift block's increments instead of R, halving
+            towards t = 1: 1/2, 1/4, ..., 2^-(n-1), 2^-(n-1) of the block. 0 (the
+            default): R equal ones, like every block. For a guided posterior: the
+            noise of a substep lands on the shape unsteered when no substep is left
+            to correct it, so the error sits in the last substep, about
+            h_last·tr(σσᵀ)/(2σ_obs²) per shape, and it drives the learned noise down.
+            8 makes h_last dt/128 for about 7 extra substeps; uniform R would need
+            128 per block. euler_maruyama and heun only.
         inverse_iterations: euler, euler_maruyama -- fixed-point iterations of each
             inverse substep; 2 is the predictor-corrector the flow always had.
         stratonovich: euler_maruyama -- add the Itô correction, so it solves the
@@ -212,6 +281,7 @@ class IntegratorCfg:
 
     kind: str = "euler"                     # euler | euler_maruyama | heun | reversible_heun
     substeps: int = 1
+    last_substeps: int = 0                  # 0 = the last block like the others
     inverse_iterations: int = 2
     stratonovich: bool = True
     adjoint: bool = False
@@ -238,6 +308,17 @@ class IntegratorCfg:
         _check_choice(self.kind, self.KINDS, "integrator.kind")
         if self.substeps < 1:
             raise ValueError(f"integrator.substeps must be >= 1, got {self.substeps}")
+        if self.last_substeps < 0:
+            raise ValueError(
+                f"integrator.last_substeps must be >= 0 (0 = like the other blocks), "
+                f"got {self.last_substeps}"
+            )
+        if self.last_substeps and self.kind not in ("euler_maruyama", "heun"):
+            raise ValueError(
+                f"integrator.last_substeps grades the last block's substeps, which "
+                f"only euler_maruyama and heun step; integrator.kind={self.kind!r} "
+                f"would ignore it"
+            )
         if self.inverse_iterations < 1:
             raise ValueError(
                 f"integrator.inverse_iterations must be >= 1, got {self.inverse_iterations}"
@@ -253,6 +334,54 @@ class IntegratorCfg:
     def options(self) -> dict:
         """This kind's constructor kwargs."""
         return {k: getattr(self, k) for k in self.OPTIONS[self.kind]}
+
+
+@dataclass
+class ControlCfg:
+    """The path posterior: how each shape's noise path is steered (controls/).
+
+    Only read under loss.objective: stochastic_lddmm, which needs a kind other than none.
+
+    Attributes:
+        kind: one of KINDS. "guided" steers from where the points are towards the
+            shape (a closed-loop control), plus a learned per-shape correction; the
+            recommended kind. "open_loop" is the correction alone: it cannot narrow
+            a shape's posterior, so it estimates the noise amplitude too small.
+        correction: guided only -- add the learned per-shape open-loop table
+        lr: learning rate of the control parameters; None: train.lr
+        refresh_every: guided only -- recompute the guide's drift path every this
+            many training steps instead of every step. It carries no gradient and is
+            an approximation already, so a path a few steps old still gives a valid
+            bound; 1 = every step.
+    """
+
+    kind: str = "none"                      # none | open_loop | guided
+    correction: bool = True
+    lr: Optional[float] = None
+    refresh_every: int = 1
+
+    KINDS = ("none", "open_loop", "guided")
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "ControlCfg":
+        reject_unknown_keys(d, {f.name for f in dataclass_fields(cls)}, what="control")
+        return cls(**d)
+
+    def __post_init__(self):
+        _check_choice(self.kind, self.KINDS, "control.kind")
+        if self.kind == "none":
+            _reject_inapplicable(self, ("correction", "lr", "refresh_every"), "control",
+                                 "control.kind is 'none'")
+            return
+        if self.kind != "guided":
+            _reject_inapplicable(self, ("correction", "refresh_every"), "control",
+                                 f"control.kind={self.kind!r} has no guide")
+        if self.refresh_every < 1:
+            raise ValueError(f"control.refresh_every must be >= 1, got {self.refresh_every}")
+        if self.lr is not None:
+            self.lr = float(self.lr)
+            if not self.lr > 0:
+                raise ValueError(f"control.lr must be > 0, got {self.lr}")
 
 
 @dataclass
@@ -309,6 +438,10 @@ class CodeCfg:
     conditioning_method: str = "concat"     # concat | film — how to apply features to velocity
     grid: int = 2                           # g — grid resolution (only if position_aware=True)
     grid_channels: int = 32                 # C — grid-head output per corner (only if position_aware=True)
+    # Learning rate of the code source's parameters (the code table or the encoder, and
+    # a pose it carries); None: train.lr. An auto-decoder's codes see a gradient only
+    # when their shape is in the batch, so they can take a larger step than the drift.
+    lr: Optional[float] = None
 
     # Encoder-specific config (only used if kind == "encoder")
     encoder_config: Optional[EncoderConfig] = dataclass_field(default=None)
@@ -316,6 +449,16 @@ class CodeCfg:
 
     # The rigid pose this code source carries, if any. Orthogonal to `kind`.
     pose: PoseCfg = dataclass_field(default_factory=PoseCfg)
+
+    def __post_init__(self):
+        if self.lr is None:
+            return
+        if self.kind == "none" and self.pose.kind == "none":
+            raise ValueError(f"code.lr={self.lr!r} would be ignored: code.kind and "
+                             f"code.pose.kind are 'none', so nothing is learned there.")
+        self.lr = float(self.lr)
+        if not self.lr > 0:
+            raise ValueError(f"code.lr must be > 0, got {self.lr}")
 
 
 @dataclass
@@ -335,7 +478,7 @@ class ChamferSideCfg:
     a field name into an actual per-vertex tensor needs the run's normalised
     shapes, which do not exist yet when Registry.create builds the data term (see
     LossCfg.data_kwargs). They are resolved once, later, at build time (see
-    field_weights.resolve_point_weight_field and runner._add_field_weighted_chamfer),
+    losses.field_weights.resolve_point_weight_field and assembly._add_field_weighted_chamfer),
     into a tensor that reaches the data term the same way any other per-point
     weight already does: as pred_w/tgt_w, supplied by UnidirectionalMappingError
     on every call.
@@ -490,12 +633,31 @@ class LossCfg:
     # Adding a loss is an entry here plus a registry line -- never a stepper edit.
     terms: List[dict] = dataclass_field(default_factory=list)
     # What training minimises over the noise. "expected": E_W[loss] over Brownian
-    # paths, which is the plain loss for a deterministic flow. "variational": the
-    # ELBO of a cohort model with per-shape path controls, the only objective that
-    # can learn noise.amplitude (docs/stochastic_resnet_lddmm_plan.md, Phase 7).
-    objective: str = "expected"             # expected | variational
+    # paths, which is the plain loss for a deterministic flow. "stochastic_lddmm":
+    # the stochastic LDDMM cohort model, which identifies the spatially correlated
+    # noise field -- minus its ELBO per shape: the Gaussian likelihood of the shape
+    # under its controlled path (data_name: gaussian, sigma = σ_obs) plus the KL of
+    # that control (control_kl), the only objective that can learn the noise
+    # amplitudes. See ExperimentCfg.validate for what it requires.
+    objective: str = "expected"             # expected | stochastic_lddmm
+    # Score shapes on shape space: before the data term the residual loses its
+    # components along the group's orbit through the target -- translation, or
+    # rigid (+ rotation); see losses/quotient.py. For rigidly aligned shapes: they
+    # cannot show those motions, but the model's noise makes them, and a
+    # raw-coordinate likelihood would charge the noise for it. Linearised at the
+    # target: exact for translation, first order for rotation. No scale quotient:
+    # it makes a model shrunk to a point fit perfectly (quotient.py). data_name:
+    # gaussian only; the guided control uses the same projection.
+    quotient: str = "none"                  # none | translation | rigid
 
-    OBJECTIVES = ("expected", "variational")
+    OBJECTIVES = ("expected", "stochastic_lddmm")
+    QUOTIENTS = ("none", "translation", "rigid")
+    # The objective's first name. Still read, so the config.json of an earlier run
+    # loads; it means stochastic_lddmm and is stored as that.
+    LEGACY_OBJECTIVES = {"variational": "stochastic_lddmm"}
+
+    def __post_init__(self):
+        self.objective = self.LEGACY_OBJECTIVES.get(self.objective, self.objective)
 
     def resolve_subsample_count(self, n_source: int) -> int:
         """Resolve subsample_M to absolute point count given source size.
@@ -533,7 +695,8 @@ class InitCfg:
       * WARM START -- a DIFFERENT config (other loss weights, other target)
         initialised from a learned deformation. ``parts: [flow]`` leaves the
         optimizer fresh, and ``continue_step_count: false`` starts the new run's
-        exports at step 0.
+        exports at step 0. ``parts: [flow]`` is also how a deterministic run
+        warm-starts a noisy one: the drift loads, the noise keeps its config.
 
     Restoring is strict: ``load_state_dict`` fails naming the mismatched
     parameters when the config no longer describes the checkpoint, so a changed
@@ -544,7 +707,9 @@ class InitCfg:
             checkpoint.resolve_checkpoint for how each is resolved.
         step: pin an exact step within a checkpoints DIRECTORY. Meaningless
             alongside a ``.pt`` path, which already names one.
-        parts: which pieces of the checkpoint to restore, out of PARTS.
+        parts: which pieces of the checkpoint to restore, out of PARTS. None (the
+            default) restores every part the checkpoint carries; a part named here
+            that the checkpoint lacks is an error.
         continue_step_count: carry on from the checkpoint's step rather than
             restarting at 0. On by default so a resumed run's checkpoints and
             exports do not overwrite the ones it resumed from. ``train.steps``
@@ -553,12 +718,14 @@ class InitCfg:
 
     # The keys CheckpointWriter puts in the file, which are exactly the keys the
     # steppers' state_dict/load_state_dict speak. Validated here so a typo'd part
-    # fails at config load rather than silently restoring nothing.
-    PARTS = ("flow", "codes", "optimizer")
+    # fails at config load rather than silently restoring nothing. "flow" is the
+    # drift (the flow without its noise field), "noise" the noise field's λ,
+    # "controls" the path controls, "sampler" the path generator.
+    PARTS = ("flow", "noise", "codes", "controls", "optimizer", "sampler")
 
     checkpoint: str
     step: Optional[int] = None
-    parts: tuple = PARTS
+    parts: Optional[tuple] = None
     continue_step_count: bool = True
 
     @classmethod
@@ -571,7 +738,10 @@ class InitCfg:
                 "directory. Drop the whole init block to train from scratch."
             )
 
-        parts = d.get("parts", cls.PARTS)
+        parts = d.get("parts")
+        if parts is None:
+            return cls(checkpoint=d["checkpoint"], step=d.get("step"),
+                       continue_step_count=bool(d.get("continue_step_count", True)))
         if isinstance(parts, str):          # `parts: flow` -> ("flow",), not 4 chars
             parts = [parts]
         parts = tuple(parts)
@@ -601,9 +771,19 @@ class TrainCfg:
     seed: Optional[int] = None
     log_every: int = 50
     save_every: int = 500
+    # 0 = off. Otherwise the loss in eval mode on the training batches every
+    # val_every steps, to loss_logs/val_history.jsonl, and its trajectories to
+    # val_trajectories/step_N/ -- with noise and noise.eval_policy "zero", the
+    # drift alone.
     val_every: int = 0
     export_shapes: int = 0                  # 0 = all shapes (pair: always 1, cohort: min(batch_size, cohort_size))
     export_strategy: str = "sequential"     # sequential | random
+    # Clip the gradient's global norm -- every trained parameter together -- to
+    # this before each optimizer step; None = off. The norm before clipping is
+    # logged as diag/grad_norm (loss_logs/, "diagnostics"). A guard against one bad
+    # step throwing the model away: set it above the norms a healthy run logs, so
+    # it acts on spikes only.
+    grad_clip: Optional[float] = None
 
 
 @dataclass
@@ -618,6 +798,7 @@ class ExperimentCfg:
     field: FieldCfg = dataclass_field(default_factory=FieldCfg)
     noise: NoiseCfg = dataclass_field(default_factory=NoiseCfg)
     integrator: IntegratorCfg = dataclass_field(default_factory=IntegratorCfg)
+    control: ControlCfg = dataclass_field(default_factory=ControlCfg)
     code: CodeCfg = dataclass_field(default_factory=CodeCfg)
     loss: LossCfg = dataclass_field(default_factory=LossCfg)
     augmentation: AugmentationCfg = dataclass_field(default_factory=AugmentationCfg)
@@ -626,6 +807,10 @@ class ExperimentCfg:
     init: Optional[InitCfg] = dataclass_field(default=None)
     centering: str = "box"                  # box | origin — see CENTERING_DOMAINS
     dtype: str = "float32"                  # float32 | float64 — see DTYPES
+    # Where the run computes: cpu | cuda | cuda:N. The model and every batch go there;
+    # data loading and the random generators stay on the CPU (see device.py). Checked
+    # for spelling here and for availability when the run is built.
+    device: str = "cpu"
     dim: int = 3                            # 2 | 3 — spatial dimension, see DIMS
     # Apply the code source's learned pose to the flow output (unidirectional only).
     # Named `use_pose` in configs; `use_encoder_pose` is the original spelling and
@@ -648,8 +833,9 @@ class ExperimentCfg:
         """
         reject_unknown_keys(d, {
             "source", "target", "output_dir", "landmarks", "field", "noise", "integrator",
-            "code", "loss", "augmentation", "train", "init", "centering", "dtype", "dim",
-            "use_pose", "use_encoder_pose", "freeze_flow_at_identity", "pose_application",
+            "control", "code", "loss", "augmentation", "train", "init", "centering", "dtype",
+            "device", "dim", "use_pose", "use_encoder_pose", "freeze_flow_at_identity",
+            "pose_application",
         })
 
         # Two spellings of one flag. Conflicting values are a mistake worth naming
@@ -668,6 +854,7 @@ class ExperimentCfg:
         field_cfg = FieldCfg(**d.get("field", {})) if "field" in d else FieldCfg()
         noise_cfg = NoiseCfg.from_dict(d.get("noise") or {})
         integrator_cfg = IntegratorCfg.from_dict(d.get("integrator") or {})
+        control_cfg = ControlCfg.from_dict(d.get("control") or {})
         loss_cfg = LossCfg(**d.get("loss", {})) if "loss" in d else LossCfg()
         augmentation_cfg = AugmentationCfg(**d.get("augmentation", {})) if "augmentation" in d else AugmentationCfg()
         train_cfg = TrainCfg(**d.get("train", {})) if "train" in d else TrainCfg()
@@ -685,6 +872,10 @@ class ExperimentCfg:
             raise ValueError(
                 f"unknown dtype {dtype!r}; expected one of {list(DTYPES)}"
             )
+
+        device = d.get("device", "cpu")
+        if not isinstance(device, str) or not re.fullmatch(r"cpu|cuda(:\d+)?", device):
+            raise ValueError(f"unknown device {device!r}; expected cpu, cuda or cuda:N")
 
         dim = d.get("dim", 3)
         if dim not in DIMS:
@@ -710,6 +901,7 @@ class ExperimentCfg:
             field=field_cfg,
             noise=noise_cfg,
             integrator=integrator_cfg,
+            control=control_cfg,
             code=code_cfg,
             loss=loss_cfg,
             augmentation=augmentation_cfg,
@@ -717,6 +909,7 @@ class ExperimentCfg:
             init=init_cfg,
             centering=centering,
             dtype=dtype,
+            device=device,
             dim=dim,
             use_encoder_pose=use_pose,
             freeze_flow_at_identity=d.get("freeze_flow_at_identity", False),
@@ -735,10 +928,30 @@ class ExperimentCfg:
 
         Raises:
             ValueError: naming the inconsistency
-            NotImplementedError: loss.objective 'variational' (plan Phase 7)
         """
         noisy = self.noise.kind != "none"
         _check_choice(self.loss.objective, LossCfg.OBJECTIVES, "loss.objective")
+        if self.loss.quotient == "similarity":
+            raise ValueError(
+                "loss.quotient: similarity was removed: projecting out the target's "
+                "scale direction makes the loss proportional to the model's size, so "
+                "a drift that shrinks the shape to a point fits perfectly. Use none "
+                "or rigid, with shapes whose sizes are kept."
+            )
+        _check_choice(self.loss.quotient, LossCfg.QUOTIENTS, "loss.quotient")
+
+        if self.train.grad_clip is not None and not self.train.grad_clip > 0:
+            raise ValueError(f"train.grad_clip must be positive, or null for no clipping; "
+                             f"got {self.train.grad_clip}")
+        if self.loss.quotient != "none" and self.loss.data_name != "gaussian":
+            raise ValueError(
+                f"loss.quotient={self.loss.quotient!r} scores the landmark residual on "
+                f"shape space, which is defined for data_name: gaussian only (not "
+                f"{self.loss.data_name!r})."
+            )
+        if "quotient" in self.loss.data_kwargs:
+            raise ValueError("set loss.quotient, not loss.data_kwargs.quotient: the "
+                             "guided control reads it too")
 
         if self.freeze_flow_at_identity and noisy:
             raise ValueError(
@@ -763,19 +976,57 @@ class ExperimentCfg:
                 f"into Brownian increments, but noise.kind is 'none': there is no path, "
                 f"and the drift steps once per block regardless. Set substeps: 1."
             )
-        if self.noise.learn and self.loss.objective != "variational":
+        if not noisy and self.integrator.last_substeps:
             raise ValueError(
-                f"noise.learn=true needs loss.objective: variational. Under "
+                f"integrator.last_substeps={self.integrator.last_substeps} splits the "
+                f"last drift block into Brownian increments, but noise.kind is 'none': "
+                f"there is no path. Remove it."
+            )
+        if self.noise.learn and self.loss.objective != "stochastic_lddmm":
+            raise ValueError(
+                f"noise.learn=true needs loss.objective: stochastic_lddmm. Under "
                 f"objective {self.loss.objective!r} no term rewards noise, so training "
-                f"only ever drives λ to 0. Set noise.learn: false to fit the drift "
-                f"under a fixed λ."
+                f"only ever drives lambda to 0. Set noise.learn: false to fit the drift "
+                f"under a fixed lambda."
             )
-        if self.loss.objective == "variational":
-            raise NotImplementedError(
-                "loss.objective='variational' (per-shape path controls with a Girsanov "
-                "KL) is not implemented yet; see docs/stochastic_resnet_lddmm_plan.md, "
-                "Phase 7."
-            )
+        if self.loss.objective != "stochastic_lddmm":
+            if self.control.kind != "none":
+                raise ValueError(
+                    f"control.kind={self.control.kind!r} is the posterior of "
+                    f"loss.objective: stochastic_lddmm, and would be ignored under "
+                    f"{self.loss.objective!r}. Set the objective, or control.kind: none."
+                )
+            return
+
+        # loss.objective: stochastic_lddmm. Each requirement is what keeps the ELBO an
+        # ELBO, or keeps the noise identifiable; all failures are reported together.
+        needs = []
+        if not noisy:
+            needs.append("noise.kind other than 'none': the noise is what the "
+                         "posterior steers")
+        if self.control.kind == "none":
+            needs.append("control.kind: guided (or open_loop): the per-shape posterior")
+        if self.integrator.kind not in ("euler_maruyama", "heun"):
+            needs.append(f"integrator.kind euler_maruyama or heun, the schemes that "
+                         f"apply path controls (not {self.integrator.kind!r})")
+        if self.code.kind != "none":
+            needs.append(f"code.kind: none (not {self.code.kind!r}): a per-shape code "
+                         f"explains each shape for free, the KL never sees it, and the "
+                         f"noise amplitude collapses to 0")
+        if self.loss.data_name != "gaussian":
+            needs.append(f"loss.data_name: gaussian (not {self.loss.data_name!r}): the "
+                         f"likelihood, summed over the landmarks, with sigma = the observation noise")
+        if self.loss.direction != "forward":
+            needs.append("loss.direction: forward: the posterior maps template to shape")
+        if self.loss.subsample_M != 0:
+            needs.append("loss.subsample_M: 0: the likelihood needs every landmark")
+        if self.augmentation.kind != "none" or self.use_encoder_pose \
+                or self.code.pose.kind != "none":
+            needs.append("no augmentation and no pose: the shapes must be aligned "
+                         "beforehand (scripts/align_hands.py)")
+        if needs:
+            raise ValueError("loss.objective='stochastic_lddmm' needs:\n  - "
+                             + "\n  - ".join(needs))
 
 
 def _parse_code_config(code_dict: dict) -> CodeCfg:

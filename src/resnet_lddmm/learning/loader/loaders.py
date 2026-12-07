@@ -206,7 +206,10 @@ class CohortBatchLoader:
 
             # Stack points [B, N, 3] and create shape_ids [B]
             points = torch.stack([s.points.squeeze(0) for s in selected_shapes], dim=0)  # [B, N, 3]
-            shape_ids = torch.arange(len(selected_shapes), dtype=torch.long)  # [B] = [0, 1, 2, ...]
+            # [B] cohort indices of the selected shapes: what per-shape tables (codes,
+            # path controls) are looked up by. Not 0..B-1, which names the wrong
+            # rows whenever a mini-batch is a random subset.
+            shape_ids = indices.to(torch.long)
 
             # Optionally stack weights
             weights = None

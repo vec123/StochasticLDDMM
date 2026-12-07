@@ -138,7 +138,11 @@ class DeformationClient:
         set_default_dtype(train_cfg)
 
         flow = build_flow(train_cfg)
-        flow.load_state_dict(checkpoint["flow"])
+        # The noise field is its own checkpoint part; checkpoints written before the
+        # split carry it inside "flow", and have no "noise" part.
+        state = dict(checkpoint["flow"])
+        state.update({f"noise.{k}": v for k, v in checkpoint.get("noise", {}).items()})
+        flow.load_state_dict(state)
 
         kwargs.setdefault("pose_application", getattr(train_cfg, "pose_application", "post"))
         return cls(flow, transform, **kwargs)
