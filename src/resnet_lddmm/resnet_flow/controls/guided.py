@@ -13,7 +13,7 @@ the drift leaves unexplained; x − x̄_t is how far this path has already stray
 is exact for a constant σ and a drift that shifts all paths alike, and otherwise a
 good first guess: the same construction as the guided proposals used to simulate
 landmark bridges (Delyon & Hu; Schauer, van der Meulen & van Zanten; Arnaudon, Holm
-& Sommer), here inside a variational objective. An open-loop table on top learns
+& Sommer), here inside the stochastic_lddmm objective. An open-loop table on top learns
 what the approximation misses.
 
 Unlike an open-loop control it reacts to the state, so it can pull every sampled

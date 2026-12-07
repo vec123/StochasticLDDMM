@@ -24,17 +24,18 @@ class FlowRealization:
     applied.
     """
 
-    def __init__(self, flow, code: Optional[Tensor] = None, path=None):
-        """Bind a flow to a code and a path.
+    def __init__(self, flow, code: Optional[Tensor] = None, path=None, control=None):
+        """Bind a flow to a code, a path and (for a posterior) a path control.
 
         Args:
             flow: a Flow
             code: [B, n_z] per-shape code, or None for an unconditioned field
             path: BrownianPath [K, R, B, J], or None for the drift alone
+            control: u(k, r, here) -> [B, J] steering the path (see Dynamics), or None
         """
         self.flow = flow
         self.dynamics = Dynamics(flow.field, flow.num_steps, code=code,
-                                 noise=flow.noise, path=path)
+                                 noise=flow.noise, path=path, control=control)
 
     @property
     def code(self) -> Optional[Tensor]:
@@ -114,4 +115,9 @@ class FlowRealization:
             self.flow,
             None if self.code is None else self.code.detach(),
             None if self.path is None else self.path.detach(),
+            self.dynamics.control,
         )
+
+    def drift_only(self) -> "FlowRealization":
+        """The same code with no noise: the drift's own map, deterministic."""
+        return FlowRealization(self.flow, self.code)

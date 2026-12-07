@@ -19,7 +19,7 @@ recognised here (``is_deterministic``) so every scheme can skip the noise withou
 doing arithmetic on zeros, which keeps them bit-identical to a scheme that never
 had noise.
 
-Control. A variational posterior steers the noise: substep r of block k draws its
+Control. A path posterior steers the noise: substep r of block k draws its
 increment from N(u·h, h·LLᵀ) instead of the prior's N(0, h·I), so it uses
 u(k, r, q)·h + L ΔW_{k,r}, with u and L evaluated at the substep's START point q
 (non-anticipative, as Girsanov requires). A control returns the rate u alone
@@ -65,7 +65,7 @@ class Dynamics:
         noise: the noise field σ; NoNoise for none
         path: the Brownian increments, [K, R, B, J]; None for no noise
         control: u(k, r, here) -> [B, J] or a Steering, the path control of a
-            variational posterior, with here = noise.at(q) at the substep's start
+            path posterior, with here = noise.at(q) at the substep's start
             points q; None for the prior. Needs a noise field and a path.
     """
 

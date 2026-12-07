@@ -35,24 +35,28 @@ class _PicardInverse(SteppingIntegrator):
             raise ValueError(f"inverse_iterations must be >= 1, got {inverse_iterations}")
         self.inverse_iterations = int(inverse_iterations)
 
-    def _noise(self, q, dynamics, k, r):
-        """The non-drift part of F at q; only called with noise to apply."""
+    def _noise(self, at, dw, h):
+        """The non-drift part of F at at.points (a NoiseAt) for the increment dw over
+        a substep of length h; only called with noise."""
         raise NotImplementedError
 
-    def step(self, q, dynamics, k, r):
+    def step(self, q, dynamics, k, r, dw, here):
+        h = dynamics.width(k, r)
         v = dynamics.drift(q, k)
-        if dynamics.is_deterministic:
-            return q + dynamics.substep * v, v
-        return q + dynamics.substep * v + self._noise(q, dynamics, k, r), v
+        if dw is None:
+            return q + h * v, v
+        return q + h * v + self._noise(here, dw, h), v
 
-    def step_back(self, q, dynamics, k, r):
+    def step_back(self, q, dynamics, k, r, dw, here):
+        h = dynamics.width(k, r)
         y = q
-        for _ in range(self.inverse_iterations):
+        for i in range(self.inverse_iterations):
             v = dynamics.drift(y, k)
-            if dynamics.is_deterministic:
-                y_next = q - dynamics.substep * v
+            if dw is None:
+                y_next = q - h * v
             else:
-                y_next = q - dynamics.substep * v - self._noise(y, dynamics, k, r)
+                at = here if i == 0 else dynamics.noise.at(y)
+                y_next = q - h * v - self._noise(at, dw, h)
             y = y_next
         # v is the velocity of the last iteration: the one the returned point used.
         return y, v
@@ -93,10 +97,10 @@ class EulerMaruyama(_PicardInverse):
         super().__init__(inverse_iterations)
         self.stratonovich = bool(stratonovich)
 
-    def _noise(self, q, dynamics, k, r):
-        displacement = dynamics.noise.displacement(q, dynamics.increment(k, r))
+    def _noise(self, at, dw, h):
+        displacement = at.displacement(dw)
         if self.stratonovich:
-            displacement = displacement + dynamics.substep * dynamics.noise.ito_correction(q)
+            displacement = displacement + h * at.ito_correction()
         return displacement
 
     def __repr__(self):

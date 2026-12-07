@@ -52,7 +52,9 @@ class FrameTransform:
         Returns:
             Transformed points in the same shape
         """
-        return (points - self.center) / self.scale
+        # The transform lives where the data was loaded (CPU); the points may be on
+        # the run's device, so its tensors follow them.
+        return (points - self.center.to(points.device)) / self.scale.to(points.device)
 
     def invert(self, points):
         """Invert the transform: points * scale + center, then apply pose if available.
@@ -66,15 +68,15 @@ class FrameTransform:
             Inverted points (with learned pose applied if available)
         """
         # First denormalize: x * scale + center
-        world_points = points * self.scale + self.center
+        world_points = points * self.scale.to(points.device) + self.center.to(points.device)
 
         # Then apply encoder-learned rotation and translation if available
         if self.rotation is not None:
             # Rotation: points @ R^T (works for any shape ending in 3)
-            world_points = torch.matmul(world_points, self.rotation.T)
+            world_points = torch.matmul(world_points, self.rotation.T.to(points.device))
 
         if self.translation is not None:
-            world_points = world_points + self.translation
+            world_points = world_points + self.translation.to(points.device)
 
         return world_points
 

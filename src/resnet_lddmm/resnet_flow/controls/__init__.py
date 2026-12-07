@@ -1,4 +1,4 @@
-"""Path controls: the variational posterior of a stochastic cohort model.
+"""Path controls: the path posterior of the stochastic LDDMM cohort model.
 
     prior       dφ = v_θ(t, φ) dt + σ_λ(φ) ∘ dW
     posterior   the same, with shape i's path steered: dW -> u_i(t, φ_t) dt + dW,

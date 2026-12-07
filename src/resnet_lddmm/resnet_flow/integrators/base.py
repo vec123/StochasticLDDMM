@@ -11,13 +11,14 @@ which is the inverse of a Stratonovich flow.
 """
 
 import abc
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 from torch import Tensor
 
 from src.resnet_lddmm.resnet_flow.integrators.dynamics import Dynamics
 from src.resnet_lddmm.resnet_flow.integrators.trajectory import Trajectory
+from src.resnet_lddmm.resnet_flow.noise_fields import NoiseAt
 
 
 class Integrator(abc.ABC):
@@ -56,29 +57,46 @@ class SteppingIntegrator(Integrator):
     k's R substeps (forwards, or backwards in reverse order), and records the
     points at every block boundary and the block's drift velocity: the mean of
     its substeps' velocities, which a single substep returns unchanged.
+
+    The loop also owns the noise increment: it draws ΔW for each substep, shifts
+    it by the control when the dynamics has one (forwards only), sums the control
+    energy, and hands the step the increment to apply -- None when there is no
+    noise, so a deterministic step never touches the path. With noise it also
+    evaluates the field at the substep's start point once (``noise.at(q)``), for
+    the control and the step to share.
     """
 
     @abc.abstractmethod
-    def step(self, q: Tensor, dynamics: Dynamics, k: int, r: int) -> Tuple[Tensor, Tensor]:
-        """Substep r of block k, forwards.
+    def step(self, q: Tensor, dynamics: Dynamics, k: int, r: int,
+             dw: Optional[Tensor], here: Optional[NoiseAt]) -> Tuple[Tensor, Tensor]:
+        """Substep r of block k, forwards, applying the noise increment ``dw``.
+
+        Args:
+            dw: [B, J] increment of this substep (control included), or None
+                when the realisation is deterministic
+            here: the noise field at q (dynamics.noise.at(q)), or None with dw
 
         Returns:
             (moved points, the drift velocity the substep applied), both [B, N, D]
         """
 
     @abc.abstractmethod
-    def step_back(self, q: Tensor, dynamics: Dynamics, k: int, r: int) -> Tuple[Tensor, Tensor]:
+    def step_back(self, q: Tensor, dynamics: Dynamics, k: int, r: int,
+                  dw: Optional[Tensor], here: Optional[NoiseAt]) -> Tuple[Tensor, Tensor]:
         """Undo substep r of block k: (moved points, drift velocity undone)."""
 
     def forward(self, q0, dynamics):
         self._check(q0, dynamics)
         return self._run(q0, dynamics, blocks=range(dynamics.steps),
-                         substeps=lambda: range(dynamics.resolution), step=self.step)
+                         substeps=lambda k: range(dynamics.substeps(k)), step=self.step)
 
     def inverse(self, q1, dynamics):
         self._check(q1, dynamics)
+        if dynamics.control is not None:
+            raise ValueError("a path control steers the forward flow only; its "
+                             "inverse is not defined")
         return self._run(q1, dynamics, blocks=reversed(range(dynamics.steps)),
-                         substeps=lambda: reversed(range(dynamics.resolution)),
+                         substeps=lambda k: reversed(range(dynamics.substeps(k))),
                          step=self.step_back)
 
     def _check(self, q, dynamics):
@@ -88,17 +106,32 @@ class SteppingIntegrator(Integrator):
     def _run(q, dynamics, blocks, substeps, step):
         points = [q]
         velocities = []
+        energy = None
         for k in blocks:
-            block = []
-            for r in substeps():
-                q, v = step(q, dynamics, k, r)
+            block, weights = [], []
+            for r in substeps(k):
+                dw, here = None, None
+                if not dynamics.is_deterministic:
+                    here = dynamics.noise.at(q)
+                    dw, cost = dynamics.controlled_increment(k, r, here)
+                    if cost is not None:
+                        energy = cost if energy is None else energy + cost
+                q, v = step(q, dynamics, k, r, dw, here)
                 block.append(v)
+                weights.append(dynamics.fraction(k, r))
             points.append(q)
             # One substep: its velocity as is, so R = 1 stays bit-identical to the
-            # plain ResNet step.
-            velocities.append(block[0] if len(block) == 1 else torch.stack(block).mean(0))
+            # plain ResNet step. Several: their mean over the block's time, a plain
+            # mean when they are equally long.
+            if len(block) == 1:
+                velocities.append(block[0])
+            elif len(set(weights)) == 1:
+                velocities.append(torch.stack(block).mean(0))
+            else:
+                velocities.append(sum(w * v for w, v in zip(weights, block)))
         return Trajectory(
             points=torch.stack(points),
             velocities=torch.stack(velocities),
             dt=dynamics.dt,
+            control_energy=energy,
         )

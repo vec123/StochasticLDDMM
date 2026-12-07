@@ -70,6 +70,12 @@ class ReversibleHeun(Integrator):
 
     def _solve(self, q: Tensor, dynamics: Dynamics, reverse: bool) -> Trajectory:
         dynamics.check(q)
+        if dynamics.control is not None:
+            raise ValueError("ReversibleHeun does not apply path controls; use "
+                             "EulerMaruyama or Heun for loss.objective: stochastic_lddmm")
+        if dynamics.path is not None and dynamics.path.grid is not None:
+            raise ValueError("ReversibleHeun steps a uniform time grid; a graded one "
+                             "(integrator.last_substeps) needs EulerMaruyama or Heun")
         if self.adjoint and dynamics.path is not None and dynamics.path.dw.requires_grad:
             raise ValueError(
                 "the adjoint cannot differentiate through the Brownian path; "

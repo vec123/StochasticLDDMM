@@ -1,6 +1,9 @@
-"""Generative sampling from learned code distribution (STEPS T30)."""
+"""Generative sampling: from the learned code distribution (STEPS T30), and from the
+stochastic flow's prior."""
 
 import torch
+
+from src.resnet_lddmm.resnet_flow.noise_fields import PathSampler
 
 
 def sample_codes(Z, n):
@@ -67,3 +70,27 @@ def synthesize(flow, code, template_points):
 
     # Compute inverse trajectory: φ⁻¹(template)
     return flow.realize(code).inverse(template_points)
+
+
+@torch.no_grad()
+def sample_prior(flow, template_points, n, seed=None, code=None):
+    """n shapes from the flow's prior: the template flowed along n fresh noise paths.
+
+    The model's shape distribution, dφ = v dt + σ ∘ dW from the template -- no
+    control, no observation noise. With NoNoise every sample is the drift's map.
+
+    Args:
+        flow: Flow (its noise field sets the prior's spread)
+        template_points: [1, N, D] template, in the flow's (normalised) frame
+        n: number of samples
+        seed: seed of the paths; None for a fresh draw
+        code: [1, n_z] or [n, n_z] code for a conditioned drift, else None
+
+    Returns:
+        [n, N, D] samples
+    """
+    path = PathSampler(seed).sample(flow.path_spec(n), dtype=template_points.dtype,
+                                    device=template_points.device)
+    if code is not None and code.shape[0] == 1:
+        code = code.expand(n, -1)
+    return flow.realize(code, path)(template_points.expand(n, -1, -1)).end

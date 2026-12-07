@@ -15,7 +15,9 @@ from torch import Tensor
 
 from src.resnet_lddmm.resnet_flow.fields.base import VelocityField
 from src.resnet_lddmm.resnet_flow.integrators import Euler, Identity, Integrator
-from src.resnet_lddmm.resnet_flow.noise_fields import BrownianPath, NoiseField, NoNoise, PathSpec
+from src.resnet_lddmm.resnet_flow.noise_fields import (
+    BrownianPath, NoiseField, NoNoise, PathSpec, time_grid,
+)
 from src.resnet_lddmm.resnet_flow.realization import FlowRealization
 
 
@@ -32,7 +34,8 @@ class Flow(nn.Module):
     """
 
     def __init__(self, field: VelocityField, integrator: Optional[Integrator] = None,
-                 noise: Optional[NoiseField] = None, num_steps: int = 10, substeps: int = 1):
+                 noise: Optional[NoiseField] = None, num_steps: int = 10, substeps: int = 1,
+                 last_substeps: int = 0):
         """
         Args:
             field: the drift network; maps positions to velocities
@@ -41,15 +44,20 @@ class Flow(nn.Module):
             num_steps: K, drift blocks over [0, 1]
             substeps: R, Brownian increments per drift block in the paths this flow
                 asks for (path_spec)
+            last_substeps: the last block's increments instead, halving towards
+                t = 1 (noise_fields.time_grid); 0 for R equal ones like the others
         """
         super().__init__()
         if substeps < 1:
             raise ValueError(f"substeps must be >= 1, got {substeps}")
+        if last_substeps < 0:
+            raise ValueError(f"last_substeps must be >= 0, got {last_substeps}")
         self.field = field
         self.noise = NoNoise() if noise is None else noise
         self.integrator = Euler() if integrator is None else integrator
         self.num_steps = num_steps
         self.substeps = substeps
+        self.last_substeps = last_substeps
 
     @property
     def spatial_dim(self) -> int:
@@ -62,22 +70,27 @@ class Flow(nn.Module):
         return isinstance(self.integrator, Identity)
 
     def path_spec(self, batch: int) -> PathSpec:
-        """The shape of a Brownian path for ``batch`` shapes under this flow: [K, R, B, J]."""
-        return PathSpec(steps=self.num_steps, resolution=self.substeps, batch=batch,
-                        channels=self.noise.channels)
+        """The shape of a Brownian path for ``batch`` shapes under this flow: [K, R, B, J],
+        R the most substeps a block has, with the time grid (time_grid)."""
+        grid = time_grid(self.num_steps, self.substeps, self.last_substeps)
+        resolution = self.substeps if grid is None else max(self.substeps, self.last_substeps)
+        return PathSpec(steps=self.num_steps, resolution=resolution, batch=batch,
+                        channels=self.noise.channels, grid=grid)
 
-    def realize(self, code: Optional[Tensor] = None,
-                path: Optional[BrownianPath] = None) -> FlowRealization:
+    def realize(self, code: Optional[Tensor] = None, path: Optional[BrownianPath] = None,
+                control=None) -> FlowRealization:
         """Bind this flow to a code and a path: the map one step applies everywhere.
 
         Args:
             code: [B, n_z] per-shape code, or None for an unconditioned field
             path: Brownian increments [K, R, B, J], or None for the drift alone
+            control: u(k, r, here) -> [B, J], a path posterior's control
+                (controls/), or None for the prior
 
         Returns:
             FlowRealization
         """
-        return FlowRealization(self, code, path)
+        return FlowRealization(self, code, path, control)
 
     def forward(self, *args, **kwargs):
         raise TypeError(

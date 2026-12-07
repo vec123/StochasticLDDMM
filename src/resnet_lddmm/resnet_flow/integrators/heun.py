@@ -22,22 +22,24 @@ from src.resnet_lddmm.resnet_flow.integrators.base import SteppingIntegrator
 class Heun(SteppingIntegrator):
     """Stochastic Heun; deterministic Heun when there is no noise to apply."""
 
-    def step(self, q, dynamics, k, r):
-        return self._heun(q, dynamics, k, r, sign=1.0)
+    def step(self, q, dynamics, k, r, dw, here):
+        return self._heun(q, dynamics, k, r, dw, here, sign=1.0)
 
-    def step_back(self, q, dynamics, k, r):
-        return self._heun(q, dynamics, k, r, sign=-1.0)
+    def step_back(self, q, dynamics, k, r, dw, here):
+        return self._heun(q, dynamics, k, r, dw, here, sign=-1.0)
 
     @staticmethod
-    def _heun(q, dynamics, k, r, sign):
-        h = sign * dynamics.substep
-        stochastic = not dynamics.is_deterministic
-        dw = sign * dynamics.increment(k, r) if stochastic else None
+    def _heun(q, dynamics, k, r, dw, here, sign):
+        h = sign * dynamics.width(k, r)
+        stochastic = dw is not None
+        # One increment for both stages -- control included, evaluated at q -- so a
+        # controlled substep is the plain Heun step along the shifted path.
+        dw = sign * dw if stochastic else None
 
         v1 = dynamics.drift(q, k)
         f1 = h * v1
         if stochastic:
-            f1 = f1 + dynamics.noise.displacement(q, dw)
+            f1 = f1 + here.displacement(dw)
 
         predicted = q + f1
         v2 = dynamics.drift(predicted, k)

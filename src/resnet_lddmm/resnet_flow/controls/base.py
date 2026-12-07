@@ -1,4 +1,4 @@
-"""PathControl ABC: how a variational posterior steers each shape's Brownian path."""
+"""PathControl ABC: how a path posterior steers each shape's Brownian path."""
 
 import abc
 from typing import Callable, Union
@@ -19,7 +19,7 @@ class PathControl(nn.Module, abc.ABC):
     """One control per cohort shape, bound to a training batch each step.
 
     Its parameters are part of the model like codes are: trained with the
-    variational objective, checkpointed as the "controls" part.
+    stochastic_lddmm objective, checkpointed as the "controls" part.
     """
 
     @abc.abstractmethod
