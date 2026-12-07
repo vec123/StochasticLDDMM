@@ -1,0 +1,54 @@
+# Deterministic conditional cohort on SYNTHETIC baby faces, trained WITHOUT
+# correspondence: the mean face -> 800 faces, one auto-decoder code per face, chamfer
+# data term. The hands runs (configs/hands/conditional_800*.yaml) with a surface loss
+# instead of landmarks, on data whose true latents are known.
+#
+# The faces are the baby SSM's mean plus its 10 leading modes (72% of its variance)
+# with N(0, 1) coefficients, each written as 8000 points uniform over its surface:
+# none is a vertex, and none corresponds to a template vertex
+# (scripts/synthesize_ssm.py). truth.npz keeps the coefficients and the exact vertices
+# for evaluation.
+#
+# From the repository root:
+#   python scripts/synthesize_ssm.py ../GMM_morph/src/mat_model/BabyFaceModel.mat --n 800 --out data/baby_ssm
+#   python scripts/synthesize_ssm.py ../GMM_morph/src/mat_model/BabyFaceModel.mat --n 200 --seed 1 --out data/baby_ssm_heldout
+#   python -m src.resnet_lddmm.resnet_flow.cli configs/baby/conditional_ssm_chamfer.yaml
+
+source: data/baby_ssm/shapes
+target: data/baby_ssm/template.vtp       # the SSM's mean face, 31k vertices
+output_dir: outputs/baby/conditional_ssm_chamfer
+device: cuda                            # ~0.2 s/step, 5.9 GiB peak at batch 50
+dim: 3
+
+field:
+  kind: time_varying
+  num_steps: 10                         # K
+  width: 128
+
+integrator:
+  kind: heun                            # plain backprop, no adjoint
+
+code:
+  kind: auto_decoder
+  n_z: 16                               # the truth has 10 latent dimensions
+  lr: 3.0e-3
+
+loss:
+  data_name: chamfer                    # symmetric, no correspondence
+  sigma: 0.01                           # near the chamfer floor of 2000 random points
+                                        # per surface (~0.01 RMS); the faces deviate
+                                        # from the mean by ~0.02 in this frame
+  kinetic_weight: 0.1
+  code_reg_weight: 1.0e-3
+  subsample_M: 2000                     # template AND target, drawn independently per step
+
+train:
+  mode: cohort
+  steps: 6000
+  batch: 50                             # each code is updated every 16 steps on average
+  lr: 1.0e-3
+  seed: 0
+  log_every: 100
+  val_every: 0
+  save_every: 500
+  export_shapes: 2
