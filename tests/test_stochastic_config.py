@@ -1,5 +1,7 @@
 """The noise: and integrator: config blocks, their build functions and their rules.
 
+Training with them is tests/test_stochastic_training.py.
+
 Run from the repository root:
 
     python -m unittest tests.test_stochastic_config
@@ -8,27 +10,36 @@ Run from the repository root:
 import dataclasses
 import inspect
 import json
-import math
 import os
-import tempfile
 import unittest
 
-import numpy as np
 import torch
 
 from src.resnet_lddmm.learning.registry import Registry
 from src.resnet_lddmm.resnet_flow import assembly
-from src.resnet_lddmm.resnet_flow.config import ExperimentCfg, IntegratorCfg, NoiseCfg
+from src.resnet_lddmm.resnet_flow.cli import load_config
+from src.resnet_lddmm.resnet_flow.config import (
+    ControlCfg, ExperimentCfg, IntegratorCfg, LossCfg, NoiseCfg,
+)
 from src.resnet_lddmm.resnet_flow.integrators import (
     Euler, EulerMaruyama, Heun, Identity, ReversibleHeun,
 )
 from src.resnet_lddmm.resnet_flow.noise_fields import (
-    AMPLITUDE_MODES, KERNELS, KernelGridNoise, NoNoise, PathSampler, PathSpec,
+    AMPLITUDE_MODES, KERNELS, SPATIAL_MODES, KernelGridNoise, NoNoise, PathSampler, PathSpec,
 )
+from src.resnet_lddmm.resnet_flow.losses.quotient import QUOTIENTS
 from src.resnet_lddmm.resnet_flow.noise_fields.sampler import POLICIES
 
 # The hands setting: 17 x 17 centres over [0, 1]^2 with the default 2·radius margin.
 GRID = {"kind": "kernel_grid", "radius": 0.15, "spacing": 0.1, "amplitude": 0.02}
+# A valid stochastic_lddmm configuration, as configs/hands/stochastic_lddmm.yaml.
+STOCHASTIC_LDDMM = {
+    "noise": {**GRID, "amplitudes": "per_centre_matrix", "learn": True, "smoothness": 1.0},
+    "integrator": {"kind": "heun"},
+    "control": {"kind": "guided"},
+    "loss": {"objective": "stochastic_lddmm", "data_name": "gaussian", "sigma": 0.005,
+             "subsample_M": 0},
+}
 
 
 def _cfg(**overrides):
@@ -125,6 +136,27 @@ class Building(unittest.TestCase):
                 self.assertEqual(reloaded.noise, cfg.noise)
                 self.assertEqual(reloaded.integrator, cfg.integrator)
 
+    def test_shipped_hands_configs(self):
+        root = os.path.join(os.path.dirname(__file__), "..", "configs", "hands")
+        stochastic = load_config(os.path.join(root, "stochastic_lddmm.yaml"))
+        synthetic = load_config(os.path.join(root, "synthetic.yaml"))
+        self.assertEqual((stochastic.loss.objective, stochastic.control.kind),
+                         ("stochastic_lddmm", "guided"))
+        # The hands are aligned, so their likelihood is on shape space.
+        self.assertEqual(stochastic.loss.quotient, "none")
+        self.assertEqual(stochastic.noise.entropy, 1.0)
+        self.assertEqual(stochastic.train.grad_clip, 1000.0)
+        # The synthetic check is the real run on other data.
+        self.assertEqual(dataclasses.replace(synthetic, source="", target="", output_dir=""),
+                         dataclasses.replace(stochastic, source="", target="", output_dir=""))
+        drift = load_config(os.path.join(root, "drift.yaml"))
+        noise = load_config(os.path.join(root, "noise.yaml"))
+        self.assertEqual(drift.noise.kind, "none")
+        self.assertEqual(noise.noise.kind, "kernel_grid")
+        # Like-for-like: apart from the noise block and where it writes, the same run.
+        self.assertEqual(dataclasses.replace(drift, output_dir=""),
+                         dataclasses.replace(noise, noise=NoiseCfg(), output_dir=""))
+
     def test_yaml_exponents_without_a_dot_are_numbers(self):
         # PyYAML reads 2e-2 as the string "2e-2".
         noise = NoiseCfg(kind="kernel_grid", radius="1e-1", spacing=0.1, amplitude="2e-2")
@@ -142,17 +174,116 @@ class Rules(unittest.TestCase):
         self.assertRejected("deterministic ResNet step", noise=GRID,
                             integrator={"kind": "euler"})
 
-    def test_learning_the_noise_needs_the_variational_objective(self):
-        self.assertRejected("needs loss.objective: variational",
+    def test_learning_the_noise_needs_the_stochastic_lddmm_objective(self):
+        self.assertRejected("needs loss.objective: stochastic_lddmm",
                             noise={**GRID, "learn": True}, integrator={"kind": "heun"})
-        # Under the variational objective noise.learn is legal; only the objective
-        # itself is still missing.
-        self.assertRejected("Phase 7", NotImplementedError, noise={**GRID, "learn": True},
-                            integrator={"kind": "heun"}, loss={"objective": "variational"})
+        cfg = _cfg(**STOCHASTIC_LDDMM)
+        self.assertTrue(cfg.noise.learn)
+        self.assertEqual(cfg.control.kind, "guided")
 
     def test_objective(self):
-        self.assertRejected("Phase 7", NotImplementedError, loss={"objective": "variational"})
         self.assertRejected("unknown loss.objective", loss={"objective": "map"})
+        # The objective's first name, as the config.json of earlier runs spells it,
+        # loads as stochastic_lddmm and is dumped under the new name.
+        legacy = _cfg(**{**STOCHASTIC_LDDMM,
+                         "loss": {**STOCHASTIC_LDDMM["loss"], "objective": "variational"}})
+        self.assertEqual(legacy.loss.objective, "stochastic_lddmm")
+        self.assertEqual(dataclasses.asdict(legacy)["loss"]["objective"], "stochastic_lddmm")
+
+    def test_stochastic_lddmm_requirements_are_listed_together(self):
+        with self.assertRaises(ValueError) as caught:
+            _cfg(loss={"objective": "stochastic_lddmm"})
+        message = str(caught.exception)
+        for need in ("noise.kind other than 'none'", "control.kind: guided",
+                     "integrator.kind euler_maruyama or heun", "loss.data_name: gaussian",
+                     "loss.subsample_M: 0"):
+            self.assertIn(need, message)
+        for key, value, need in (
+                ("code", {"kind": "auto_decoder"}, "code.kind: none"),
+                ("loss", {**STOCHASTIC_LDDMM["loss"], "direction": "bidirectional"},
+                 "loss.direction: forward"),
+                ("integrator", {"kind": "reversible_heun"}, "euler_maruyama or heun")):
+            with self.subTest(key=key):
+                self.assertRejected(need, **{**STOCHASTIC_LDDMM, key: value})
+
+    def test_shape_space(self):
+        self.assertRejected("unknown loss.quotient", loss={"quotient": "affine"})
+        self.assertRejected("data_name: gaussian only",
+                            loss={"quotient": "rigid", "data_name": "l2"})
+        self.assertRejected("similarity was removed",
+                            **{**STOCHASTIC_LDDMM, "loss": {**STOCHASTIC_LDDMM["loss"],
+                                                       "quotient": "similarity"}})
+        self.assertRejected("set loss.quotient",
+                            loss={"data_name": "gaussian", "data_kwargs": {"quotient": "rigid"}})
+        cfg = _cfg(**{**STOCHASTIC_LDDMM, "loss": {**STOCHASTIC_LDDMM["loss"], "quotient": "rigid"}})
+        self.assertEqual(cfg.loss.quotient, "rigid")
+        self.assertEqual(_cfg().loss.quotient, "none")
+
+    def test_entropy(self):
+        self.assertRejected("noise.entropy would be ignored",
+                            noise={**GRID, "entropy": 1.0}, integrator={"kind": "heun"})
+        self.assertRejected("noise.entropy must be >= 0",
+                            **{**STOCHASTIC_LDDMM, "noise": {**STOCHASTIC_LDDMM["noise"], "entropy": -1.0}})
+        cfg = _cfg(**{**STOCHASTIC_LDDMM, "noise": {**STOCHASTIC_LDDMM["noise"], "entropy": 0.5}})
+        self.assertEqual(cfg.noise.entropy, 0.5)
+
+    def test_gradient_clipping(self):
+        self.assertIsNone(_cfg().train.grad_clip)
+        self.assertEqual(_cfg(train={"grad_clip": 5.0}).train.grad_clip, 5.0)
+        for value in (0.0, -1.0):
+            with self.subTest(value=value):
+                self.assertRejected("train.grad_clip must be positive", train={"grad_clip": value})
+
+    def test_controls(self):
+        self.assertRejected("posterior of loss.objective: stochastic_lddmm",
+                            control={"kind": "guided"})
+        self.assertRejected(r"control\.correction=False would be ignored",
+                            **{**STOCHASTIC_LDDMM, "control": {"kind": "open_loop", "correction": False}})
+        self.assertRejected(r"control\.refresh_every=5 would be ignored",
+                            **{**STOCHASTIC_LDDMM, "control": {"kind": "open_loop", "refresh_every": 5}})
+        self.assertRejected(r"refresh_every must be >= 1",
+                            **{**STOCHASTIC_LDDMM, "control": {"kind": "guided", "refresh_every": 0}})
+        self.assertRejected("unknown control.kind", control={"kind": "bridge"})
+        self.assertEqual(_cfg(**{**STOCHASTIC_LDDMM, "control": {"kind": "open_loop"}}).control.kind,
+                         "open_loop")
+
+    def test_noise_learning_options(self):
+        heun = {"kind": "heun"}
+        self.assertRejected("noise.lr would be ignored", noise={**GRID, "lr": 1e-3},
+                            integrator=heun)
+        self.assertRejected("noise.smoothness would be ignored",
+                            **{**STOCHASTIC_LDDMM, "noise": {**STOCHASTIC_LDDMM["noise"],
+                                                        "amplitudes": "shared"}})
+        cfg = _cfg(**STOCHASTIC_LDDMM)
+        self.assertEqual((cfg.noise.amplitudes, cfg.noise.smoothness), ("per_centre_matrix", 1.0))
+
+    def test_code_learning_rate(self):
+        self.assertRejected(r"code\.lr=0\.01 would be ignored", code={"lr": 1e-2})
+        self.assertRejected(r"code\.lr must be > 0", code={"kind": "auto_decoder", "lr": 0})
+        cfg = _cfg(code={"kind": "auto_decoder", "n_z": 4, "lr": "1e-2"},
+                   train={"mode": "cohort", "lr": 1e-3})
+        self.assertEqual(cfg.code.lr, 1e-2)
+        # The codes' own group takes code.lr; the drift keeps train.lr. Without
+        # code.lr the codes fall back to train.lr.
+        code_source = assembly.build_code_source(cfg.code, num_shapes=3)
+        groups = assembly._param_groups(cfg, assembly.build_flow(cfg), code_source, None)
+        self.assertEqual([g.get("lr") for g in groups], [None, 1e-2])
+        self.assertIs(groups[1]["params"][0], code_source.codes.weight)
+        cfg = _cfg(code={"kind": "auto_decoder", "n_z": 4}, train={"mode": "cohort", "lr": 1e-3})
+        groups = assembly._param_groups(cfg, assembly.build_flow(cfg),
+                                        assembly.build_code_source(cfg.code, num_shapes=3), None)
+        self.assertEqual(groups[1]["lr"], 1e-3)
+
+    def test_mixing_channels(self):
+        heun = {"kind": "heun"}
+        mixing = {**GRID, "amplitudes": "mixing"}
+        self.assertRejected("noise.channels is the number", noise=mixing, integrator=heun)
+        self.assertRejected("noise.channels is the number", noise={**GRID, "channels": 8},
+                            integrator=heun)
+        self.assertRejected("must be an integer >= 1", noise={**mixing, "channels": 0},
+                            integrator=heun)
+        cfg = _cfg(noise={**mixing, "channels": 8}, integrator=heun)
+        self.assertEqual(assembly.build_flow(cfg).noise.channels, 8)
 
     def test_freezing(self):
         self.assertRejected("ignores noise.kind", freeze_flow_at_identity=True, noise=GRID,
@@ -216,7 +347,10 @@ class NamesMatchTheImplementation(unittest.TestCase):
                          set(Registry.available("integrator")))
         self.assertEqual(set(NoiseCfg.KERNELS), set(KERNELS))
         self.assertEqual(NoiseCfg.AMPLITUDES, AMPLITUDE_MODES)
+        self.assertEqual(NoiseCfg.SPATIAL, SPATIAL_MODES)
         self.assertEqual(set(NoiseCfg.EVAL_POLICIES), set(POLICIES))
+        self.assertEqual(set(ControlCfg.KINDS) - {"none"}, set(Registry.available("control")))
+        self.assertEqual(LossCfg.QUOTIENTS, QUOTIENTS)
 
     def test_every_option_is_a_constructor_argument(self):
         self.assertEqual(set(IntegratorCfg.OPTIONS), set(IntegratorCfg.KINDS))
@@ -224,41 +358,6 @@ class NamesMatchTheImplementation(unittest.TestCase):
             with self.subTest(kind=kind):
                 accepted = inspect.signature(Registry.resolve("integrator", kind)).parameters
                 self.assertLessEqual(set(options), set(accepted))
-
-
-class Training(unittest.TestCase):
-
-    @classmethod
-    def setUpClass(cls):
-        cls.tmp = tempfile.TemporaryDirectory()
-        cls.root = cls.tmp.name
-        t = np.linspace(0, 2 * np.pi, 30, endpoint=False)
-        for name, (a, b) in (("source", (1.0, 0.6)), ("target", (1.2, 0.5))):
-            np.save(os.path.join(cls.root, f"{name}.npy"),
-                    np.stack([a * np.cos(t), b * np.sin(t)], axis=1))
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.tmp.cleanup()
-
-    def _cfg(self, name, **overrides):
-        return _cfg(source=os.path.join(self.root, "source.npy"),
-                    target=os.path.join(self.root, "target.npy"),
-                    output_dir=os.path.join(self.root, name),
-                    train={"steps": 3, "lr": 1e-2, "seed": 0},
-                    loss={"data_name": "l2", "subsample_M": 0}, **overrides)
-
-    def test_the_integrator_block_reaches_training(self):
-        stepper, loader, _ = assembly.build(self._cfg("heun", integrator={"kind": "heun"}))
-        self.assertIs(type(stepper.flow.integrator), Heun)
-        batches = iter(loader)
-        for _ in range(3):
-            _, loss, _ = stepper.train_step(*next(batches))
-            self.assertTrue(math.isfinite(loss))
-
-    def test_noise_is_refused_until_training_samples_paths(self):
-        with self.assertRaisesRegex(NotImplementedError, "does not sample"):
-            assembly.build(self._cfg("noisy", noise=GRID, integrator={"kind": "heun"}))
 
 
 if __name__ == "__main__":

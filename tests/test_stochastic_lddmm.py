@@ -1,8 +1,8 @@
-"""The variational cohort model: path controls, learned noise fields, their training.
+"""The stochastic LDDMM cohort model: path controls, learned noise fields, their training.
 
 Run from the repository root:
 
-    python -m unittest tests.test_variational
+    python -m unittest tests.test_stochastic_lddmm
 
 The linear-Gaussian test is the one that checks the objective itself: with a
 constant noise field and no drift the marginal likelihood is known in closed form,
@@ -551,7 +551,7 @@ class LinearGaussianShapeSpace(unittest.TestCase):
         self.assertGreater(self._loss("rigid", control_quotient="none") / exact, 1.05)
 
 
-class VariationalTraining(unittest.TestCase):
+class StochasticLDDMMTraining(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
@@ -570,21 +570,21 @@ class VariationalTraining(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def _cfg(self, name, variational=True, **overrides):
+    def _cfg(self, name, stochastic=True, **overrides):
         d = {"dim": 2, "source": self.cohort, "target": self.template,
              "output_dir": os.path.join(self.root, "runs", name),
              "field": {"kind": "time_varying", "num_steps": 3, "width": 16},
              "integrator": {"kind": "heun"},
              "train": {"mode": "cohort", "steps": 2, "batch": 4, "lr": 1e-2, "seed": 0,
                        "save_every": 1, "log_every": 1},
-             "loss": {"data_name": "gaussian" if variational else "l2", "sigma": 0.05,
+             "loss": {"data_name": "gaussian" if stochastic else "l2", "sigma": 0.05,
                       "subsample_M": 0}}
-        if variational:
+        if stochastic:
             d["noise"] = {"kind": "kernel_grid", "radius": 0.3, "spacing": 0.25,
                           "amplitude": 0.02, "amplitudes": "per_centre_matrix", "learn": True,
                           "smoothness": 0.5, "entropy": 0.5, "lr": 1e-2}
             d["control"] = {"kind": "guided"}
-            d["loss"]["objective"] = "variational"
+            d["loss"]["objective"] = "stochastic_lddmm"
         d.update(overrides)
         return ExperimentCfg.from_dict(d)
 
@@ -669,7 +669,7 @@ class VariationalTraining(unittest.TestCase):
         self.assertEqual(len(references), 2)
 
     def test_shape_space_and_clipping(self):
-        cfg = self._cfg("clipped", loss={"objective": "variational", "data_name": "gaussian",
+        cfg = self._cfg("clipped", loss={"objective": "stochastic_lddmm", "data_name": "gaussian",
                                          "sigma": 0.05, "subsample_M": 0,
                                          "quotient": "rigid"},
                         train={"mode": "cohort", "steps": 2, "batch": 4, "lr": 1e-2, "seed": 0,
@@ -705,8 +705,8 @@ class VariationalTraining(unittest.TestCase):
         self.assertTrue(torch.equal(stepper.flow.noise.shear, state["noise"]["shear"]))
         self.assertTrue(torch.equal(stepper.control.table, state["controls"]["table"]))
 
-        # A deterministic run warm-starts the variational one through its drift.
-        drift = self._cfg("drift", variational=False)
+        # A deterministic run warm-starts the stochastic_lddmm one through its drift.
+        drift = self._cfg("drift", stochastic=False)
         runner.run(drift)
         warm = self._cfg("warm", init={"checkpoint": os.path.join(drift.output_dir, "checkpoints"),
                                        "parts": ["flow"]})
@@ -714,7 +714,7 @@ class VariationalTraining(unittest.TestCase):
         runner.restore_from(warm, stepper)
         self.assertTrue(torch.allclose(stepper.flow.noise.amplitude, torch.tensor(0.02)))
         # ...but a noisy checkpoint's parts cannot land in a deterministic run.
-        back = self._cfg("back", variational=False,
+        back = self._cfg("back", stochastic=False,
                          init={"checkpoint": os.path.join(cfg.output_dir, "checkpoints")})
         stepper, _, _ = assembly.build(back)
         with self.assertRaises((RuntimeError, ValueError)):
