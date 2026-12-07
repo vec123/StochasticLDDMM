@@ -1,0 +1,74 @@
+# Hands cohort, stochastic LDDMM: learn the drift AND where / in which direction the
+# hands vary (the noise field), from the 40 aligned hands.
+#
+#   prior Q         dφ = v_θ(t, φ) dt + σ_λ(φ) ∘ dW      (one drift for all hands)
+#   posterior P_i   the same with dW -> w_i(t, φ_t) dt + dW: its Itô drift differs
+#                   from Q's by σ_λ w_i (the Itô correction is shared and cancels)
+#   loss        data   |S_i − φ₁(T)|² / (2 σ_obs²), summed over the landmarks
+#               KL     KL(P_i || Q) = ½ ∫ |w_i|² dt
+#               kinetic ½ ∫ |v_θ|² dt, a prior on the drift
+#               entropy −∫_Ω log det σ_λσ_λᵀ dx, rewards noise; Ω = the band around
+#                       the hands
+#
+# From the repository root (align the hands first):
+#   python scripts/align_hands.py
+#   python -m src.resnet_lddmm.resnet_flow.cli configs/hands/stochastic_lddmm.yaml
+#   python scripts/noise_report.py outputs/hands/stochastic_lddmm
+#
+# Check the method on synthetic.yaml first: same model, data with a known answer.
+
+source: data/hands_aligned/shapes       # similarity-aligned (scripts/align_hands.py)
+target: data/hands_aligned/template.npy # their Procrustes mean
+output_dir: outputs/hands/stochastic_lddmm
+dim: 2
+
+field:
+  kind: time_varying
+  num_steps: 10
+  width: 64
+
+integrator:   # euler_maruyama or heun: they apply path controls  
+  kind: heun    
+  substeps: 4                      
+  last_substeps: 16     
+noise:
+  kind: kernel_grid
+  kernel: gaussian
+  radius: 0.15
+  spacing: 0.1
+  amplitude: 0.01                       # initial λ, isotropic everywhere
+  amplitudes: per_centre_matrix         # an ellipse per centre: where AND which direction.
+                                        # per_centre: where only; shared: one λ
+  learn: true
+  entropy: 0.01                          # weight of the entropy loss; untuned
+  mc_samples: 2
+  antithetic: true
+  eval_policy: zero                     # val = the drift alone
+
+control:
+  kind: guided                          # closed loop + learned per-hand correction
+  refresh_every: 10                     # recompute the guide's drift path and Grams every
+                                        # 10 steps: no gradient flows through them
+
+loss:
+  objective: stochastic_lddmm
+  data_name: gaussian                   # the likelihood, summed over the 56 landmarks
+  sigma: 0.005                          # σ_obs, landmark error in normalised units: an
+                                        # assumption -- the hands are ~1 unit across
+  kinetic_weight: 500                   # prior on the drift
+  subsample_M: 0
+
+train:
+  mode: cohort
+  steps: 1001
+  batch: 40
+  lr: 1.0e-3
+  grad_clip: 1000.0                     # global-norm clip against one bad step. The first
+                                        # run logged 50-190 while healthy, 1.3e6 when it
+                                        # diverged; check diag/grad_norm in loss_logs and
+                                        # keep this above the healthy level
+  seed: 0
+  log_every: 50
+  val_every: 100
+  save_every: 500
+  export_shapes: 4

@@ -1,0 +1,53 @@
+# Hands cohort with Eulerian noise: drift.yaml plus a noise block.
+#
+#   dφ = v_θ(t, φ) dt + Σ_l σ_l(φ) ∘ dW^l
+#
+# Training minimises the Monte Carlo estimate of E_W[loss] (loss_history.jsonl);
+# val (eval_policy zero) scores the drift alone, like drift.yaml's val. Sweep λ
+# via noise.amplitude; keep spacing <= radius.
+#
+# From the repository root:
+#   python -m src.resnet_lddmm.resnet_flow.cli configs/hands/noise.yaml
+
+source: data/hands_npy
+target: data/hands_npy/hand_1.npy
+output_dir: outputs/hands/noise
+dim: 2
+
+field:
+  kind: time_varying
+  num_steps: 10
+  width: 64
+
+integrator:
+  kind: heun
+  substeps: 1                           # R: Brownian increments per drift step. R > 1
+                                        # also refines the drift's step, so drift.yaml
+                                        # is no longer like-for-like
+
+noise:
+  kind: kernel_grid                     # a Gaussian field per grid node and axis
+  kernel: gaussian
+  radius: 0.15                          # normalised units; the hands span [0, 1]
+  spacing: 0.1                          # 17 x 17 nodes over [-0.3, 1.3]^2, J = 578
+  amplitude: 0.02                       # λ
+  mc_samples: 2                         # paths per shape and step
+  antithetic: true                      # as (W, -W)
+  eval_policy: zero                     # val = the drift alone
+
+loss:
+  data_name: l2
+  sigma: 0.05
+  kinetic_weight: 0.1
+  subsample_M: 0
+
+train:
+  mode: cohort
+  steps: 2000
+  batch: 40
+  lr: 1.0e-3
+  seed: 0                               # also seeds the paths (noise.seed unset)
+  log_every: 50
+  val_every: 100
+  save_every: 500
+  export_shapes: 4
