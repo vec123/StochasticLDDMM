@@ -1,0 +1,934 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=2.5cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+
+\newtheorem{proposition}{Proposition}
+\theoremstyle{remark}
+\newtheorem{remark}{Remark}
+\theoremstyle{definition}
+\newtheorem{definition}{Definition}
+
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\Pb}{\mathbb{P}}
+\newcommand{\Qb}{\mathbb{Q}}
+\newcommand{\tr}{\operatorname{tr}}
+\newcommand{\KL}{\operatorname{KL}}
+\newcommand{\diag}{\operatorname{diag}}
+\newcommand{\id}{\mathrm{id}}
+\newcommand{\sobs}{\sigma_{\mathrm{obs}}}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\cfg}[1]{\texttt{#1}}
+
+\title{Stochastic ResNet-LDDMM:\\ the theory behind the implementation}
+\author{}
+\date{26 September 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This note states the model the code in \code{src/resnet\_lddmm/resnet\_flow} fits, and
+why each part is built the way it is. A cohort of landmark shapes is modelled as the
+image of one template under independent realisations of a stochastic flow of
+homeomorphisms: a Kunita flow whose drift is a time-varying residual network (the
+ResNet-LDDMM velocity field) and whose noise is Eulerian, a finite family of smooth
+vector fields on a grid of centres, shared by every point. Two things are learned:
+the drift, the deformation common to the cohort, and the noise field, where and in
+which direction the shapes vary. The noise is learned by maximising a variational
+lower bound on the likelihood of the cohort; each shape's posterior over noise paths
+is a controlled SDE steered by a guided control, and its cost is the Girsanov KL,
+written with It\^o drifts. An entropy loss on the noise rewards noise where the shapes
+are. Optionally the likelihood is taken on the quotient by translation and rotation;
+there is deliberately no scale quotient. The note also records what the implementation assumes, where it
+departs from the theory it builds on, and the failure modes observed so far.
+\end{abstract}
+
+\tableofcontents
+
+%======================================================================
+\section{Setting and notation}
+%======================================================================
+
+The data are $n$ shapes $S_1,\dots,S_n\in\R^{N\times D}$, each $N$ landmarks in
+$D\in\{2,3\}$ dimensions, in correspondence by index, and a template
+$T\in\R^{N\times D}$. A configuration $q\in\R^{N\times D}$ is identified with a vector in
+$\R^{ND}$ whenever matrices act on it. Everything is computed in a normalised frame:
+all shapes and the template are mapped jointly by one similarity
+$\tilde x = (x-c)/s$ that fits their common bounding box into the unit cube
+(\cfg{centering: box}). Lengths in this note are in that frame; covariances convert
+back to raw units by the factor $s^2$.
+
+\begin{center}
+\begin{tabular}{@{}ll@{}}
+\toprule
+Symbol & Meaning \\
+\midrule
+$\varphi_t$, $q_t=\varphi_t(T)$ & the flow and the template's landmarks at time $t\in[0,1]$\\
+$v_\theta(t,x)$ & drift: the ResNet velocity field, parameters $\theta$\\
+$\sigma_l$, $l=1..J$ & noise fields $\R^D\to\R^D$; $\sigma(x)\in\R^{D\times J}$ stacks them\\
+$\Sigma(q)\in\R^{ND\times J}$ & $\sigma$ evaluated at every landmark of $q$, stacked\\
+$G(q)=\Sigma(q)\Sigma(q)^\top$ & covariance per unit time of the landmarks' noise\\
+$W$ & $J$-dimensional Brownian motion, one per shape\\
+$K$, $R$, $h=1/(KR)$ & drift blocks, substeps per block, substep length\\
+$\sobs$ & observation noise of the landmarks (\cfg{loss.sigma})\\
+$u_i(t,q)\in\R^J$ & path control of shape $i$'s posterior\\
+$P_i$ & projector off the rigid orbit through $S_i$ (Section~\ref{sec:shape-space})\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+%======================================================================
+\section{The deterministic part: ResNet-LDDMM}
+%======================================================================
+
+LDDMM represents a deformation as the endpoint of a flow
+$\partial_t\varphi_t = v_t\circ\varphi_t$, $\varphi_0=\id$. ResNet-LDDMM~\cite{amor}
+parameterises the velocity with one residual block per time step. Here the
+\cfg{time\_varying} field has $K$ blocks, block $k$ acting on $[t_k,t_{k+1})$,
+$t_k=k/K$:
+\begin{equation}
+  v_\theta(t,x) = v_k(x) = W_3^{(k)}\bigl(W_2^{(k)}\rho(W_1^{(k)}x+b_1^{(k)})+b_2^{(k)}\bigr),
+  \qquad t\in[t_k,t_{k+1}),
+\end{equation}
+with $\rho$ a ReLU and $W_3^{(k)}$ initialised to zero, so that the flow starts at the
+identity. The block evaluates every point independently: $v_\theta(t,\cdot)$ is a
+vector field on $\R^D$, not a function of the whole configuration. One forward Euler
+step per block,
+\begin{equation}
+  q_{k+1} = q_k + \tfrac1K\,v_k(q_k),
+\end{equation}
+is exactly a residual network with $K$ blocks, which is what makes the deterministic
+model a ResNet.
+
+The drift is regularised by its kinetic energy along the landmark trajectories,
+\begin{equation}
+  E_{\mathrm{kin}} = \frac12\int_0^1 \frac1N\sum_{n=1}^N \bigl|v_\theta(t,q_{t,n})\bigr|^2\,dt,
+\end{equation}
+discretised per block, averaged over the shapes of a batch, and taken along whichever
+trajectory the step integrated (noisy or steered, once there is noise). This is an $L^2$ norm
+at the landmarks, not the RKHS norm $\|v\|_V^2$ of LDDMM: nothing ties the network to
+a geodesic, and the only thing that prices a detour of the drift is this term, with
+weight \cfg{loss.kinetic\_weight} (Section~\ref{sec:failure}).
+
+%======================================================================
+\section{The stochastic model: a Kunita flow with Eulerian noise}
+%======================================================================
+
+\subsection{The SDE}
+The flow is perturbed by noise that is fixed in space (Eulerian) and driven by one
+Brownian motion shared by every point:
+\begin{equation}\label{eq:model}
+  d\varphi_t(x) = v_\theta\bigl(t,\varphi_t(x)\bigr)\,dt
+    + \sum_{l=1}^{J}\sigma_l\bigl(\varphi_t(x)\bigr)\circ dW_t^l,
+  \qquad \varphi_0=\id,
+\end{equation}
+with $\circ$ the Stratonovich integral. For the template's landmarks,
+$dq_t = v_\theta(t,q_t)\,dt + \Sigma(q_t)\circ dW_t$.
+
+This is the model of stochastic LDDMM~\cite{ipmi,arhoso} without its momentum
+equation. In~\cite{ipmi} the landmarks follow
+$dq_i = \partial_{p_i}H\,dt + \sum_l\sigma_l(q_i)\circ dW^l$ with the momentum $p$
+perturbed through the cotangent lift of the same fields; the position equation is the
+same as here, but the drift $\partial_p H$ is carried by the landmarks' momenta. Here
+the drift is a field $v_\theta(t,\cdot)$ fixed in space: a point displaced by the noise
+feels the drift at its new location. The model is therefore a Kunita
+flow~\cite{kunita,kunitaflows} with local characteristics
+\begin{equation}
+  b_t(x) = v_\theta(t,x) + c(x), \qquad
+  a(x,y) = \sum_{l=1}^J \sigma_l(x)\sigma_l(y)^\top,
+\end{equation}
+$c$ the It\^o correction of Section~\ref{sec:ito}. (Stochastic EPDiff with zero
+momentum is itself a Kunita flow~\cite{kunitaflows}.)
+
+\subsection{Why Eulerian noise}
+Independent noise per landmark tears a shape apart and changes meaning with the number
+of landmarks. With one $W$ shared by all points, nearby points read nearly the same
+smooth fields with the same increments, so the flow stays a homeomorphism, and the
+motion of any finite set of points is the restriction of one random map. This gives
+the properties that~\cite{kunitaflows} asks of a shape process: it is defined
+independently of the discretisation (a subsampled and a full-resolution flow agree on
+common points), it preserves shape structure, and it is determined by its two-point
+motions, so it is recoverable from landmarks. Rigid-motion equivariance, the
+remaining axiom, is given up on purpose: the noise is meant to depend on where in the
+(aligned) frame a point sits.
+
+On regularity: Kunita's theory gives a unique flow of homeomorphisms for Lipschitz
+characteristics, and of $C^{l-1}$ diffeomorphisms for $C^l$ ones. The noise part here
+is $C^2$ or smoother (Section~\ref{sec:noise}); the ReLU drift is Lipschitz only, so
+the flow is bi-Lipschitz rather than smooth.
+
+\subsection{The cohort model}
+Each shape is the template under its own realisation, observed with isotropic noise:
+\begin{equation}\label{eq:cohort}
+  S_i = \varphi_1^{(i)}(T) + \varepsilon_i,\qquad
+  \varphi^{(i)}\ \text{i.i.d.\ solutions of \eqref{eq:model}},\qquad
+  \varepsilon_i\sim\mathcal N(0,\sobs^2 I_{ND}).
+\end{equation}
+One drift serves the whole cohort; it plays the role of the initial momentum of
+stochastic LDDMM, the mean deformation. The per-shape variation is carried entirely by
+the noise. The parameters are $\theta$ (drift) and $\lambda$ (noise amplitudes). The
+likelihood $p(S_i\mid\theta,\lambda)=\E_W\,\mathcal N\bigl(S_i;\varphi^W_1(T),\sobs^2I\bigr)$ has no
+closed form; Section~\ref{sec:stochastic-lddmm} bounds it.
+
+%======================================================================
+\section{Noise fields}\label{sec:noise}
+%======================================================================
+
+\subsection{Kernel fields on a grid}
+Following~\cite{ipmi}, the fields are radial kernels around fixed centres
+$\delta_1,\dots,\delta_C$, one field per centre and axis, $J=CD$:
+\begin{equation}
+  \sigma_{c,e}(x) = k_c(x)\,L_c\,\mathbf e_e,\qquad k_c(x)=k(|x-\delta_c|),\qquad e=1,\dots,D.
+\end{equation}
+An increment $\Delta W=(\Delta W_c)_{c}$, $\Delta W_c\in\R^D$, defines the frozen field
+$X(x)=\sum_c k_c(x)\,L_c\,\Delta W_c$. The noise covariance per unit time between two
+points is
+\begin{equation}
+  a(x,y) = \sum_{c=1}^C k_c(x)\,k_c(y)\,A_c,\qquad A_c = L_cL_c^\top,
+\end{equation}
+the ``Lagrangian noise'' of~\cite{ipmi}. $A_c$ is the \emph{local covariance} at centre
+$c$: an ellipse whose size says how much the shapes vary near $\delta_c$ and whose axes
+say in which direction. The pointwise variance is
+$V(x)=\tr a(x,x)=\sum_c k_c(x)^2\tr A_c$.
+
+\paragraph{Kernels.} Four radial profiles (\cfg{noise.kernel}): Gaussian, Mat\'ern 3/2,
+Mat\'ern 5/2 and the compactly supported cubic B-spline. All are normalised so that
+$k(0)=1$ and $k(r)=1-r^2/(2\rho^2)+o(r^2)$: the radius $\rho$ is the Gaussian's
+standard deviation for every kernel, so the Jacobian of the noise near a centre, and
+with it the It\^o correction, has the same scale whichever kernel is chosen. All are
+$C^2$, which the Stratonovich correction $(\sigma\cdot\nabla)\sigma$ needs.
+
+\paragraph{Grid.} The centres form a regular grid of spacing $\Delta$ covering the
+normalised domain plus a margin $m$ on every side (default $m=2\rho$). With
+$\Delta\lesssim\rho$ the variance $V$ is nearly flat inside the grid, so the noise
+prefers no region by construction; outside the grid it vanishes. For the hands,
+$\Delta=0.1$, $\rho=0.15$, $m=0.3$ give $17\times17=289$ centres and $J=578$ channels.
+
+\paragraph{Evaluation.} The frozen field at $N$ points is one product $K\,W$ with
+$K=[k_c(x_n)]\in\R^{N\times C}$ and $W_c=L_c\Delta W_c$: $O(NCD)$ per shape and
+evaluation, where $C$ grows as $(\text{extent}/\Delta)^D$. The Gaussian alone is
+separable, $k(|x-\delta|)=\prod_d k(|x_d-\delta_d|)$, so on a grid $K$ is the outer
+product of one $N\times n$ factor per axis, $n=C^{1/D}$ nodes per axis: $Dn$ kernel
+evaluations per point instead of $C$ distances and $C$ kernel evaluations, and the same
+matrix up to rounding. The other kernels build $K$ from the distances. A substep reads
+the noise at its start point twice, for the displacement and, under a control, for
+$\Sigma(q)^\top$; both use one $K$ (\code{noise.at(q)}).
+
+\subsection{Amplitude parameterisations}
+\cfg{noise.amplitudes} chooses how many parameters describe $L_c$:
+
+\begin{center}
+\begin{tabular}{@{}lll@{}}
+\toprule
+mode & $L_c$ & what it can express \\
+\midrule
+\cfg{shared} & $\lambda I$ & one noise level \\
+\cfg{per\_direction} & $\diag(\lambda_1,\dots,\lambda_D)$ & axis-aligned anisotropy, everywhere \\
+\cfg{per\_centre} & $\lambda_c I$ & where shapes vary \\
+\cfg{per\_channel} & $\diag(\lambda_{c,1},\dots,\lambda_{c,D})$ & where, and along which axis \\
+\cfg{per\_centre\_matrix} & $\diag(e^{a_c})\,U_c$ & where, and in which direction \\
+\cfg{mixing} & $\lambda\,\mu_c\in\R^{D\times J}$ & where, which direction, and what varies together \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\paragraph{Shared channels.} Every mode above gives each centre channels of its own, so
+$a(x,y)=\sum_c k_c(x)k_c(y)A_c$ vanishes once no centre reaches both points: landmarks
+more than a few radii apart vary independently. The drift cannot add correlation, since
+it acts point by point. On the hands, landmarks $0.4$ or more apart covary at $0.63$
+(normalised block norm) in the aligned data, and at $0.04$ in samples of a
+\cfg{per\_centre\_matrix} fit ($0.32$ once the samples are aligned the same way).
+\cfg{mixing} (\cfg{noise.channels} $=J\ge D$) has $J$ channels shared by every centre,
+channel $l$ being the field $\sum_c k_c(x)\,M_c\mathbf e_l$ with $M_c=\lambda\mu_c$, so
+\begin{equation}
+  a(x,y) = \sum_{c,c'} k_c(x)\,k_{c'}(y)\,M_cM_{c'}^\top .
+\end{equation}
+The per-centre modes are its special case $J=CD$ with $M$ block-diagonal. $\lambda$ is
+log-parameterised and $\mu$ dimensionless, with $\mathcal N(0,1/J)$ entries at the start,
+which gives the isotropic field's pointwise variance in expectation; the smoothness
+prior acts on $\mu$. The It\^o correction stays in closed form,
+$\frac12\sum_l\sum_c g_c\,\bigl((x-\delta_c)\cdot\sigma_l\bigr)\,M_c\mathbf e_l$. At small
+noise and identity drift, $q_1-T\approx\sum_l\sigma_l(T)\,W_1^l$: probabilistic PCA with
+$J$ modes whose loadings are the fields at the template. The model then matches PCA on
+the landmarks; what it adds are the modes as smooth vector fields, defined off the
+landmarks, whose flow stays a diffeomorphism at any amplitude.
+
+$J$ cannot be as small as PCA suggests. The guided control of
+Section~\ref{sec:controls} inverts $(1-t)G+\sobs^2I$ with $G$ of rank at most $J$, so
+every residual direction outside the channels' range is scaled by $1/\sobs^2$. On the
+hands ($ND=112$), $J=16$ random channels leave 30\% of $|S_i-T|^2$ out of range; the
+steered paths end further from the shapes than the template does (data term $0.130$
+against $0.109$), and the first gradient has norm $2\times10^{10}$. At $J=64$ the
+first step matches \cfg{per\_centre\_matrix} (data $0.0088$, KL $111$, gradient $209$),
+and after 150 steps the bound is $177$ against about $213$ for it.
+
+All amplitudes are log-parameterised, so they stay positive. In
+\cfg{per\_centre\_matrix}, $U_c$ is unit lower-triangular with free entries $b_c$ (the
+shear), so $L_c$ is a Cholesky factor with positive diagonal: $(a_c,b_c)\mapsto A_c$
+is a bijection onto the symmetric positive-definite matrices, an ellipse of any size,
+shape and orientation per centre. In 2D,
+\begin{equation}
+  L_c=\begin{pmatrix}e^{a_{c1}}&0\\ e^{a_{c2}}b_c&e^{a_{c2}}\end{pmatrix},\qquad
+  A_c=\begin{pmatrix}e^{2a_{c1}}&e^{a_{c1}+a_{c2}}b_c\\ e^{a_{c1}+a_{c2}}b_c&e^{2a_{c2}}(1+b_c^2)\end{pmatrix}.
+\end{equation}
+The shear starts at zero, so every mode starts from the same isotropic field.
+
+\subsection{Smoothness prior}
+With parameters per centre, centres that no landmark reaches receive no gradient from
+the data. A first-order Gaussian Markov random field prior on the grid makes them
+follow their neighbours:
+\begin{equation}
+  R_{\mathrm{smooth}}(\lambda) = \sum_{c\sim c'} |\vartheta_c-\vartheta_{c'}|^2,
+\end{equation}
+summed over neighbouring grid nodes along each axis, $\vartheta_c$ the centre's
+parameters ($\log\lambda_c$; or $(a_c,b_c)$ in the matrix mode), weighted by
+\cfg{noise.smoothness}. A constant map costs nothing.
+
+\subsection{Entropy loss}\label{sec:entropy}
+A single point's displacement over $dt$ is Gaussian with covariance $\sigma(x)\sigma(x)^\top dt$,
+$\sigma(x)\sigma(x)^\top=a(x,x)=\sum_c k_c(x)^2A_c$, whose differential entropy is
+$\frac12\log\det a(x,x)$ up to constants. The entropy loss (weight \cfg{noise.entropy}) is
+minus its integral,
+\begin{equation}\label{eq:entropy}
+  \mathcal L_{\mathrm{ent}}(\lambda) = -\int_\Omega \log\det\bigl(\sigma(x)\sigma(x)^\top\bigr)\,dx,
+\end{equation}
+so minimising it rewards noise, in every direction ($\log\det$ penalises a flat ellipse
+as much as a small one). It is computed by the midpoint rule on a grid of half the
+centre spacing, $\log\det$ through a Cholesky factor of the $D\times D$ matrix.
+
+$\Omega$ is the band within one kernel radius of the landmarks of the template and
+every shape, not the whole domain. Where no shape goes, nothing but this term acts on
+the noise: its gradient in $\log\lambda_c$ is a negative constant there, and over the
+whole box the noise far from the shapes would grow without bound. Inside the band the
+likelihood opposes it: the exact $-\log p(S_i)$ contains
+$+\frac12\log\det(G+\sobs^2I)$, the price of spreading probability over shapes that
+were not observed. For the hands the band has 412 nodes and area $|\Omega|=1.03$
+(normalised units).
+
+\paragraph{Its effect.} Two things, one on the size of the noise and one on its shape.
+Scaling every $L_c$ by $e^s$ adds $2Ds$ to every $\log\det$, so the term pulls
+$\log\lambda$ up with total gradient $2D\,|\Omega|\approx4.1$ per unit weight, the same
+whatever $\lambda$ already is. And since $\partial\log\det a/\partial a=a^{-1}$, the push
+along an eigen-direction of $a(x,x)$ is inversely proportional to its variance: the term
+widens the thin axis of each ellipse most, driving the local covariances towards
+isotropy, against the direction information \cfg{per\_centre\_matrix} is there to learn.
+
+It is a prior on $\lambda$, not part of the bound, and it biases the noise upward from
+the value the bound alone would choose. Its strength is relative to one shape: the
+objective averages $\ell_i$ over the batch (Section~\ref{sec:stochastic-lddmm}), so against
+the batch's summed bound the term weighs $B\,w_{\mathrm{ent}}$.
+
+Measured on the hands at initialisation ($\lambda=0.01$, \cfg{per\_centre\_matrix}, guided
+control), the total gradient in $\log\lambda$ is $-108$ from the data term and $+78$ from
+the KL, a net $-29$: the bound alone already raises $\lambda$. The entropy adds
+$-4.1\,w_{\mathrm{ent}}$: $-0.04$ at the shipped $w_{\mathrm{ent}}=0.01$, 0.1\% of the
+bound's pull and effectively off, and $-4.1$ at $w_{\mathrm{ent}}=1$, 14\%. Near a
+stationary point of the bound its net gradient in $\lambda$ vanishes and the entropy is
+the only force left, so its weight decides how far $\lambda$ ends above the bound's own
+optimum, and how round the ellipses are. With the guided control the bound estimates
+$\lambda$ by itself (Proposition~\ref{prop:guided}); the term is needed only where
+$\lambda$ collapses, as under an open-loop control (Proposition~\ref{prop:open}). At
+$w_{\mathrm{ent}}=0$ the objective is minus the ELBO plus the kinetic and smoothness
+priors.
+
+%======================================================================
+\section{It\^o and Stratonovich}\label{sec:ito}
+%======================================================================
+
+The It\^o form of \eqref{eq:model} is $d\varphi=(v_\theta+c)\,dt+\sigma\,dW$ with
+\begin{equation}
+  c(x) = \frac12\sum_{l}(\sigma_l\cdot\nabla)\sigma_l(x).
+\end{equation}
+For the kernel fields, write $\nabla k_c(x)=g_c(x)\,(x-\delta_c)$ with
+$g(r)=k'(r)/r$ (finite at $r=0$, where it equals $-1/\rho^2$). Then
+$(\sigma_{c,e}\cdot\nabla)\sigma_{c,e}=k_c\,g_c\,\bigl((x-\delta_c)^\top L_c\mathbf e_e\bigr)L_c\mathbf e_e$,
+and summing over $e$ uses $\sum_e L_c\mathbf e_e\mathbf e_e^\top L_c^\top=A_c$:
+\begin{equation}
+  c(x) = \frac12\sum_{c=1}^C k_c(x)\,g_c(x)\,A_c\,(x-\delta_c).
+\end{equation}
+For isotropic centres, $A_c=\lambda_c^2I$, this is $c=\nabla V/(4D)$: the
+Stratonovich model moves points, on average, up the gradient of the noise variance.
+Inside a well-spaced grid $V$ is flat and $c\approx0$; at the grid's edge $c$ pulls
+points inwards, which is why the margin keeps that edge away from the data.
+
+Stratonovich is chosen because the chain rule holds (the inverse flow is the same SDE
+run backwards on the same path) and because it is the form of the stochastic LDDMM
+literature~\cite{ipmi,arhoso}.
+
+%======================================================================
+\section{Discretisation}\label{sec:discrete}
+%======================================================================
+
+\paragraph{Time grid.} Block $k$'s drift is used on $[t_k,t_{k+1})$, split into $R$
+substeps of length $h=1/(KR)$, one Brownian increment each:
+$\Delta W_{k,r}\sim\mathcal N(0,hI_J)$ i.i.d.\ (\cfg{integrator.substeps} $=R$). Since $K$ is
+the number of network blocks, time is refined through $R$, not $K$.
+\cfg{integrator.last\_substeps} grades the last block instead: substeps of $\frac12,
+\frac14,\dots$ of it, halving towards $t=1$, where the guided control's gain
+$1/(1-t)$ is largest. The hands use 8 there, 17 substeps in all.
+
+\paragraph{Schemes.} With $F(y)=h\,v_k(y)+\sigma(y)\Delta W$ frozen over a substep:
+\begin{align}
+  \text{Heun:}\quad & \tilde q = q+F(q),\qquad q' = q+\tfrac12\bigl(F(q)+F(\tilde q)\bigr),\\
+  \text{Euler--Maruyama:}\quad & q' = q+h\,v_k(q)+\sigma(q)\Delta W+h\,c(q).
+\end{align}
+Heun is second order in $F$: it reproduces $x+X+\tfrac12(X\cdot\nabla)X+O(|X|^3)$, whose
+mean is $c(x)\,h$, so it converges to the Stratonovich SDE without a correction term.
+Euler--Maruyama is an It\^o scheme and adds $c$ explicitly. Both are strong order
+$1/2$. Reversible Heun~\cite{kidger} is available for memory-efficient adjoint
+gradients (not with path controls). With no noise (or the zero path) every scheme reduces bit-for-bit to the
+deterministic ResNet.
+
+\paragraph{Inverse.} The inverse map runs the same path backwards: increments in
+reverse order, negated. For a Stratonovich flow this is the inverse, up to the
+scheme's local error.
+
+\paragraph{One realisation per path.} Within a training step, every use of the flow
+(forward map, losses, exports) applies the same code and the same path: the code binds
+them once into a realisation $\varphi^\omega$ (\code{flow.realize}).
+
+%======================================================================
+\section{Two training objectives}
+%======================================================================
+
+\subsection{The expected loss}\label{sec:expected}
+\cfg{loss.objective: expected} minimises the loss averaged over noise paths,
+\begin{equation}
+  \mathcal L_{\mathrm{exp}}(\theta) =
+  \E_W\Bigl[\frac{1}{2\sigma^2}\,\mathcal D\bigl(\varphi^W_1(T),S\bigr)\Bigr]
+  + w_{\mathrm{kin}}\,\E_W E_{\mathrm{kin}},
+\end{equation}
+estimated with $M$ paths per step (\cfg{noise.mc\_samples}), optionally in antithetic
+pairs $(W,-W)$. It is the plain loss when there is no noise, and it is useful for
+fitting a drift under a \emph{fixed} noise field. It is not a likelihood, and it
+cannot learn the noise. For a squared error,
+\begin{equation}\label{eq:bias-variance}
+  \E_W\bigl|\varphi^W_1(T)-S\bigr|^2 = \bigl|\E_W\varphi^W_1(T)-S\bigr|^2
+  + \tr\operatorname{Cov}_W\bigl(\varphi^W_1(T)\bigr),
+\end{equation}
+so every bit of spread is pure cost: nothing rewards the noise, a learned $\lambda$
+would go to zero, and \cfg{noise.learn} with this objective is rejected by the
+configuration.
+
+Worse, the drift can reduce the spread itself. Linearising around the drift-only path
+$\bar q_t$, with $\Phi(t,s)=\partial\bar q_t/\partial\bar q_s$ the Jacobian of the drift's
+flow,
+\begin{equation}\label{eq:propagation}
+  \operatorname{Cov}\bigl(q_1\bigr) \approx \int_0^1 \Phi(1,s)\,G(\bar q_s)\,\Phi(1,s)^\top\,ds.
+\end{equation}
+Noise has a fixed size in space; a drift that expands the shape and contracts it again
+makes $\Phi(1,s)$ small for the time the shape is large, and the noise added then is
+shrunk by the contraction. A drift can also carry the shape where $G$ is small, off the
+grid. Section~\ref{sec:failure} records both happening.
+
+\subsection{The stochastic LDDMM objective}\label{sec:stochastic-lddmm}
+\cfg{loss.objective: stochastic\_lddmm} fits $\theta$ and $\lambda$ by a lower bound on the
+cohort's log-likelihood under \eqref{eq:cohort}.
+
+\paragraph{Posterior paths.} Let $\Pb$ be the prior law of $W$ (Wiener measure). For
+shape $i$, let $\Qb_i$ be the law under which $\tilde W_t = W_t-\int_0^t u_i(s,q_s)\,ds$ is
+a Brownian motion, $u_i$ adapted. Under $\Qb_i$ the landmarks solve the controlled SDE
+\begin{equation}
+  dq_t = v_\theta(t,q_t)\,dt + \Sigma(q_t)\circ\bigl(u_i(t,q_t)\,dt + d\tilde W_t\bigr),
+\end{equation}
+the prior with its path steered towards $S_i$. By Girsanov's theorem
+$d\Qb_i/d\Pb=\exp\bigl(\int u_i\cdot dW-\frac12\int|u_i|^2dt\bigr)$, so
+\begin{equation}
+  \KL(\Qb_i\,\|\,\Pb) = \E_{\Qb_i}\Bigl[\frac12\int_0^1|u_i(t,q_t)|^2\,dt\Bigr].
+\end{equation}
+
+\paragraph{In terms of drifts, and why It\^o.} Girsanov's theorem is a statement about
+It\^o drifts. For two diffusions with the same diffusion coefficient and It\^o drifts
+$b_{\Qb}$, $b_{\Pb}$,
+\begin{equation}\label{eq:kl-drifts}
+  \KL(\Qb_i\,\|\,\Pb) = \frac12\,\E_{\Qb_i}\Bigl[\int_0^1 (b_{\Qb}-b_{\Pb})^\top
+    \bigl(\sigma\sigma^\top\bigr)^{-1}(b_{\Qb}-b_{\Pb})\,dt\Bigr],
+\end{equation}
+finite only if $b_{\Qb}-b_{\Pb}$ lies in the range of $\sigma$ at every point (the
+Cameron--Martin condition). The model is simulated in Stratonovich form, whose It\^o
+drift is the Stratonovich drift plus $c$ (Section~\ref{sec:ito}):
+$b_{\Pb}=v_\theta+c$ and $b_{\Qb}=v_\theta+c+\sigma u_i$. The two laws share $\sigma$, so
+$c$ cancels and $b_{\Qb}-b_{\Pb}=\sigma u_i$ is in the range of $\sigma$ by construction;
+with $u_i$ in the row space of $\sigma$ (as the guided control is), \eqref{eq:kl-drifts}
+is $\frac12\int|u_i|^2dt$. For the flow as a whole, with linearly independent fields,
+$\frac12\int|u_i|^2dt$ is the KL exactly. Two alternatives were rejected. A drift
+difference given as an arbitrary vector field (a network) violates the range condition
+and makes the KL infinite, or, on the landmarks, ill-conditioned: $\sigma\sigma^\top$ on
+56 landmarks is nearly singular, because smooth noise cannot move neighbouring
+landmarks independently. And a reference law with a fixed It\^o drift, such as pure
+noise $f=0$, would not share $c$ with the model, so $c$ would stay in the KL; with
+one model for all shapes it would also leave the data term blind to how the shapes
+vary (it would see only their mean and total spread).
+
+\paragraph{The bound.} For any such $\Qb_i$, by Jensen,
+\begin{equation}
+  \log p(S_i) = \log\E_{\Pb}\,p(S_i\mid W)
+  \ \ge\ \E_{\Qb_i}\log p(S_i\mid W) - \KL(\Qb_i\,\|\,\Pb),
+\end{equation}
+with equality if and only if $\Qb_i$ is the posterior $\Pb(\cdot\mid S_i)$. With the
+Gaussian likelihood, the loss per shape is minus the bound without its constant,
+\begin{equation}\label{eq:elbo}
+  \ell_i = \E_{\Qb_i}\Bigl[\frac{|S_i-q_1|^2}{2\sobs^2}\Bigr]
+  + \E_{\Qb_i}\Bigl[\frac12\int_0^1|u_i|^2dt\Bigr]
+  = -\mathrm{ELBO}_i - \tfrac{ND}{2}\log(2\pi\sobs^2),
+\end{equation}
+and the objective is
+\begin{equation}
+  \mathcal L_{\mathrm{var}}(\theta,\lambda,\eta) = \frac1B\sum_{i\in\text{batch}}\ell_i
+  + w_{\mathrm{kin}}\,E_{\mathrm{kin}} + w_{\mathrm{ent}}\,\mathcal L_{\mathrm{ent}}(\lambda)
+  + w_{\mathrm{s}}\,R_{\mathrm{smooth}}(\lambda),
+\end{equation}
+$\eta$ the controls' own parameters: data and KL per shape, the kinetic energy, the
+entropy loss \eqref{eq:entropy}, and the smoothness prior. The kinetic energy, the
+entropy and the smoothness term are priors on $\theta$ and $\lambda$ (a MAP estimate for the parameters, a variational one for
+the paths). The data term \emph{sums} over landmarks (\cfg{data\_name: gaussian}),
+unlike the mean of the \cfg{l2} term: the KL is charged once per shape, so the data
+side must count every landmark for the two to trade off as the bound requires.
+
+\paragraph{The discrete bound is exact.} The scheme applies the increment
+$\Delta W_{k,r}+h\,u_i(t_{k,r},q)$ at every substep, with $u_i$ evaluated at the
+substep's start (non-anticipative). Conditionally on the past the increment is
+$\mathcal N(h u_i, hI)$ under the posterior and $\mathcal N(0,hI)$ under the prior, so
+the KL between the discrete path laws is
+$\sum_{k,r}\E\,\frac12\,h\,|u_i(t_{k,r},q_{k,r})|^2$, exactly what the code accumulates
+(\code{Trajectory.control\_energy}). The loss is thus an exact $-$ELBO of the discretised
+generative model, not only an approximation of the continuous one.
+
+\paragraph{Gradients.} Paths are reparameterised: the increments are sampled, the
+scheme is differentiated. The bound holds for any control, and the gradient is that of
+the bound for the control as built. The guided control's reference path and noise
+covariance (below) are held fixed within a step, and for \cfg{control.refresh\_every}
+steps when that is above 1.
+
+\paragraph{Requirements.} The configuration enforces what keeps this an ELBO and the
+noise identifiable: a noise field; a control; Euler--Maruyama or Heun (the schemes that
+apply controls); \cfg{data\_name: gaussian}; the forward direction; every landmark (no
+subsampling); no augmentation or pose. And \cfg{code.kind: none}: a per-shape code
+would let the drift explain each shape for free, the KL would never see it, and
+$\lambda$ would collapse.
+
+%======================================================================
+\section{Posterior controls}\label{sec:controls}
+%======================================================================
+
+The optimal control is the Doob $h$-transform,
+$u^\star(t,x)=\Sigma(x)^\top\nabla_x\log h(t,x)$ with $h(t,x)=p(S_i\mid q_t=x)$, which
+makes the bound tight. It is intractable; the code offers two approximations.
+
+\subsection{Open-loop controls and why they bias the noise}
+\cfg{control.kind: open\_loop} learns a free table $u_i(t)=\eta_{i,k}$ per shape and
+block, blind to the state. It only shifts the noise: each posterior keeps the prior's
+full spread around a moved mean, and the likelihood charges that spread as misfit.
+
+\begin{proposition}[Open-loop bias]\label{prop:open}
+Let $D=1$, $dX=\lambda\,dW$ on $[0,1]$, $X_0=0$, and shapes $S_i=X_1^{(i)}+\varepsilon_i$
+with residuals $r_i=S_i$. The best constant open-loop control gives per shape
+\[
+  \ell_i^\star = \frac{r_i^2}{2(\lambda^2+\sobs^2)} + \frac{\lambda^2}{2\sobs^2},
+\]
+and minimising $\sum_i\ell_i^\star$ over $\lambda$ gives
+$\lambda^2 = \sobs\,\overline{r^2}^{1/2}-\sobs^2$, where the maximum-likelihood estimate is
+$\lambda^2=\overline{r^2}-\sobs^2$. If $\sobs$ is learned as well, the bound is maximised at
+$\lambda=0$.
+\end{proposition}
+\begin{proof}
+With a constant control $c$, $X_1=\lambda(W_1+c)\sim\mathcal N(\lambda c,\lambda^2)$, so
+$\ell_i(c)=\bigl((r_i-\lambda c)^2+\lambda^2\bigr)/(2\sobs^2)+c^2/2$, minimised at
+$c=\lambda r_i/(\lambda^2+\sobs^2)$ with the value stated. Setting the derivative of
+$\sum_i\ell_i^\star$ in $\lambda^2$ to zero gives $(\lambda^2+\sobs^2)^2=\sobs^2\,\overline{r^2}$.
+For the last claim, the gap between the bound and the exact
+$-\log p(S_i)=r_i^2/(2(\lambda^2+\sobs^2))+\frac12\log 2\pi(\lambda^2+\sobs^2)$ is
+$\lambda^2/(2\sobs^2)-\frac12\log(1+\lambda^2/\sobs^2)$, positive for every $\lambda>0$
+and zero at $\lambda=0$. The exact likelihood depends on $\lambda^2+\sobs^2$ only, so its
+maximum is reached with $\lambda=0$, where the bound equals it; every $\lambda>0$ lowers
+the bound below that maximum.
+\end{proof}
+
+\subsection{The guided control}
+\cfg{control.kind: guided} approximates $h$ by a Gaussian, the construction of guided
+proposals for diffusion bridges~\cite{delyonhu,schauer,ipmi}. From $q_t=x$, suppose the
+landmarks keep moving with the drift as the drift-only path $\bar q$ does, carrying their
+deviation $x-\bar q_t$ unchanged, and diffuse with the local noise for the remaining time:
+\begin{equation}
+  q_1\mid q_t=x\ \approx\ \mathcal N\bigl(\bar q_1+(x-\bar q_t),\,(1-t)\,G(x)\bigr).
+\end{equation}
+Then $h(t,x)\approx\mathcal N\bigl(S_i;\ \bar q_1+x-\bar q_t,\ C_t(x)\bigr)$ with
+$C_t(x)=(1-t)G(x)+\sobs^2 I$, and, treating $C_t$ as locally constant,
+\begin{equation}\label{eq:guided}
+  u_i(t,x) = \Sigma(x)^\top\,C_t(x)^{-1}\,\bigl[(S_i-\bar q_1)-(x-\bar q_t)\bigr]
+  \ +\ \eta_{i,k}.
+\end{equation}
+$S_i-\bar q_1$ is what the drift leaves unexplained, $x-\bar q_t$ how far this path has
+already strayed. The table $\eta$ (\cfg{control.correction}) is a learned open-loop
+correction on top. The reference $\bar q$ is the drift-only path from the template,
+computed without gradient every \cfg{control.refresh\_every} steps (default: every step),
+and interpolated linearly within a block.
+
+\begin{proposition}[Exactness]\label{prop:guided}
+If $\Sigma$ is constant and the drift moves every configuration alike (so that
+$\Phi\equiv I$), \eqref{eq:guided} without the table is the exact posterior control, and
+\[
+  \ell_i = \frac12\,r_i^\top\bigl(G+\sobs^2I\bigr)^{-1}r_i + \frac12\log\det\bigl(I+G/\sobs^2\bigr),
+  \qquad r_i=S_i-\bar q_1 .
+\]
+\end{proposition}
+\begin{proof}
+Then $q_1\mid q_t=x$ is exactly Gaussian with the stated mean and covariance, so
+$h$ is exact and $u^\star=\Sigma^\top\nabla\log h$ is \eqref{eq:guided}. With the exact
+posterior the bound equals $\log p(S_i)$, and $S_i\sim\mathcal N(\bar q_1,G+\sobs^2I)$;
+subtracting the likelihood's constant $\frac{ND}{2}\log 2\pi\sobs^2$ gives the value.
+\end{proof}
+
+The test suite checks Proposition~\ref{prop:guided} by simulation
+(\code{tests/test\_stochastic\_lddmm.py}), and that the best open-loop control pays the gap of
+Proposition~\ref{prop:open}.
+
+\paragraph{Stability.} At a substep's start $t\le1-h$, so for every eigen-direction of
+$G$ with eigenvalue $g$ the fraction of the residual one substep removes is
+$hg/((1-t)g+\sobs^2)\le h/(1-t)\le1$: the feedback does not overshoot even for a small
+$\sobs$.
+
+\paragraph{Cost.} $G(x)$ is assembled as $D^2$ blocks $K\,\diag(A_{\cdot,d,e})\,K^\top$
+with $K=[k_c(x_n)]\in\R^{N\times C}$, and $C_t$ is evaluated on the reference path,
+$C_t=(1-t)G(\bar q_t)+\sobs^2I$. Without a code $\bar q$ is the template's path for
+every shape, so each substep has one $C_t$ for the whole batch ($112\times112$ for the
+hands; one per shape with a quotient, Section~\ref{sec:shape-space}), factorised and
+inverted once when the control is bound. A substep then costs one product with
+$C_t^{-1}$ and one $\Sigma(x)^\top y$, computed as $K^\top y$ followed by $L_c^\top$ from the
+same $K$ the scheme's first stage displaces with. $\bar q$ and $G(\bar q_t)$ carry no
+gradient, and \cfg{control.refresh\_every} keeps them for that many steps: a guide a few
+optimiser steps old is still a control, so the bound stays a bound, only slightly
+looser. The hands use 10.
+
+\subsection{What the guided control ignores}\label{sec:jacobian}
+The approximation assumes $\Phi(1,t)=I$: that the drift carries a deviation to the end
+unchanged. In general a deviation $\delta$ at time $t$ ends as $\Phi(1,t)\,\delta$, and the
+remaining noise as in \eqref{eq:propagation}. The theory's guidance does not assume
+this: \cite{ipmi} predicts the endpoint by flowing the current state forward, and
+guided proposals propagate through the linearised drift~\cite{schauer}. With the
+linearisation around $\bar q$,
+\begin{align}
+  C_t &= \sobs^2 I + \int_t^1 \Phi(1,s)\,G(\bar q_s)\,\Phi(1,s)^\top ds,\\
+  u_i(t,x) &= \Sigma(x)^\top\,\Phi(1,t)^\top\,C_t^{-1}\bigl[S_i-\bar q_1-\Phi(1,t)(x-\bar q_t)\bigr],
+\end{align}
+with $C_t$ accumulated backwards from $t=1$: the backward filtering, forward guiding
+scheme~\cite{bffg,kunitaflows}. Because the drift acts point by point, $\Phi$ is
+block-diagonal, one $D\times D$ Jacobian per landmark and block. This is \emph{not}
+implemented. Its absence keeps the bound valid but loosens it where the drift stretches
+or squeezes the shape, and a loose bound biases $\lambda$ low, as
+Proposition~\ref{prop:open} shows in the extreme.
+
+%======================================================================
+\section{Shape space}\label{sec:shape-space}
+%======================================================================
+
+\subsection{Why}
+Aligned data (generalised Procrustes, \code{scripts/align\_hands.py}) show none of the
+motions the alignment removed. The model produces them anyway: a smooth noise field
+over a shape comparable in size to its correlation length moves the shape largely as
+a whole. For the hands, at $\lambda=0.01$ and identity drift, 51\% of the prior's
+landmark variance is translation, rotation and scale together. Scored in raw
+coordinates, the likelihood charges the noise for motions the data cannot show. The
+theory scores a shape's class, not its placement: the likelihood on the quotient by
+the group. \cfg{loss.quotient} offers this for translation and rotation; the shipped
+configurations use plain $L^2$.
+
+\subsection{The linearised quotient}
+\cfg{loss.quotient}, one of \cfg{none}, \cfg{translation} and \cfg{rigid}, removes,
+before the data term, the residual's components along the group's orbit through the
+observed shape. The orbit's tangent space at $S$ is spanned by
+\begin{equation}
+  \underbrace{\mathbf 1\otimes\mathbf e_a}_{\text{translation},\ D},\qquad
+  \underbrace{(E_{ab}-E_{ba})(S_n-\bar S)}_{\text{rotation},\ D(D-1)/2},
+\end{equation}
+orthonormalised into $U\in\R^{ND\times k}$ (directions a degenerate shape does not span,
+such as the rotation about a line all landmarks lie on, are dropped). With
+$P=I-UU^\top$ the data term becomes
+\begin{equation}
+  \frac{|P_i(S_i-q_1)|^2}{2\sobs^2}.
+\end{equation}
+This is exact for translation, whose orbit is flat, and first order for rotation,
+which is why the data are still aligned first: it keeps what the linearisation misses
+small. Being linear, it keeps the likelihood Gaussian: the model observes
+$P_iS_i=P_iq_1+P_i\varepsilon_i$ on the $(ND-k)$-dimensional range of $P_i$.
+
+\subsection{The guided control on shape space}
+Only $P_i r$ is observed, and the Gaussian approximation gives
+\begin{equation}\label{eq:guided-quotient}
+  u_i(t,x) = \Sigma(x)^\top P\,M_t^{-1}P\,\bigl[(S_i-\bar q_1)-(x-\bar q_t)\bigr],
+  \qquad M_t=(1-t)\,PG(x)P+\sobs^2 I.
+\end{equation}
+
+\begin{proposition}\label{prop:quotient}
+$M_t$ commutes with $P$, and $PM_t^{-1}P=\bigl((1-t)PGP+\sobs^2P\bigr)^{+}$. For constant
+$\Sigma$ and $\Phi\equiv I$, \eqref{eq:guided-quotient} is the exact posterior control of
+the quotient model, and with $M=PGP+\sobs^2I$,
+\[
+  \ell_i = \frac12\,(Pr_i)^\top M^{-1}(Pr_i) + \frac12\log\det\bigl(M/\sobs^2\bigr).
+\]
+\end{proposition}
+\begin{proof}
+$PGP$ maps into $\operatorname{range}P$ and vanishes on its complement, so $M_t$ acts
+as $(1-t)PGP+\sobs^2$ on $\operatorname{range}P$ and as $\sobs^2$ on the complement; both
+are invariant, hence $M_tP=PM_t$, and on $\operatorname{range}P$ the inverse of $M_t$ is
+the pseudo-inverse of $(1-t)PGP+\sobs^2P$. The posterior score of the observation
+$y=PS_i$ given $q_t=x$ is then $PM_t^{-1}P\,r$, which gives
+\eqref{eq:guided-quotient}. For the value: $y\sim\mathcal N\bigl(P\bar q_1,\,P(G+\sobs^2I)P\bigr)$
+on $\operatorname{range}P$, whose pseudo-determinant is $\det M/\sobs^{2k}$; subtracting
+the likelihood's constant $\frac{ND-k}{2}\log 2\pi\sobs^2$ leaves the stated form.
+\end{proof}
+
+With $P=I$ both reduce to Proposition~\ref{prop:guided}. The test suite checks the
+value for a constant but correlated $\Sigma$ that does not commute with $P$, for every
+quotient: the simulated loss is within 0.7--1.3\% of the formula ($K=10$, $R=4$, 4000
+paths). A control built without the projection, on the rigid likelihood, is 2.6 times
+worse: it spends KL steering motions the likelihood ignores.
+
+\subsection{No scale quotient}
+Adding the scale direction $S-\bar S$ to $U$ looks like the natural next step, and it is
+wrong.
+
+\begin{proposition}[Collapse]\label{prop:collapse}
+Let $P$ remove translation, rotation and the scale direction at $S$. Then for every
+model output $q$ with centroid $\bar q$,
+$|P(S-q)|^2 = |P(q-\bar q)|^2$; in particular the data term of $\bar q+c\,(q-\bar q)$ is
+$c^2$ times that of $q$, and a model shrunk to a point fits perfectly.
+\end{proposition}
+\begin{proof}
+$P$ annihilates $S-\bar S$ and every translation, and $S-q=(S-\bar S)+(\bar S-\bar q)-(q-\bar q)$.
+\end{proof}
+
+The projection removes the \emph{target's} scale, so what remains is the model's own
+shape, scaled with it. A drift finds this at once: the first run with it shrank the
+hand from size 0.31 to 0.001, with a data term of $6.5\times10^{-7}$ and almost no KL.
+Normalising the \emph{model's} size instead makes the loss exactly scale invariant, but
+then the drift's scale is free, and since the noise has a fixed size in space,
+shrinking the shape makes the noise relatively stronger: drift and noise amplitude
+become interchangeable, held apart only by the kinetic energy. Scale has to stay in the
+likelihood. The test suite checks, for every quotient offered, that the data term of
+a scaled prediction is smallest near scale 1 and far above that at scale 0.
+
+\subsection{Consequences}
+With a quotient, where the model places the shape is free in the likelihood, exactly
+for translation. Only the kinetic energy holds the drift near the template, which matters
+because the noise field is finite (Section~\ref{sec:failure}). Reports on such a run
+compare model and data after the same linearised alignment
+(Section~\ref{sec:evaluation}).
+
+%======================================================================
+\section{Failure modes and open problems}\label{sec:failure}
+%======================================================================
+
+\paragraph{Noise dilution by the drift.} Under the expected loss, the hands drift learned
+to grow the hand $2.6\times$ in its first step and shrink it back in its last (size
+$0.32\to0.83\to0.26$). Mid-flow, $\Phi(1,t)$ has median singular value 0.28, and the
+prior's landmark spread at $t=1$ drops from 0.075 to 0.025: exactly \eqref{eq:bias-variance}
+with \eqref{eq:propagation}. Escaping the grid contributes little there (0.025 against
+0.028 with the grid widened).
+
+\paragraph{Shrinking to a point.} With the scale quotient of
+Proposition~\ref{prop:collapse}, since removed.
+
+\paragraph{Escaping the grid.} The first stochastic LDDMM run, on aligned hands with a raw
+likelihood, diverged between steps 50 and 100 (gradient norm 190 to $1.3\times10^6$) and settled
+on a drift that carries the whole hand off the grid, where the noise is zero (centroid
+at $(3.1,-2.6)$ by $t=0.9$), and back in the last block at speed 42. A penalty on
+landmarks leaving the grid's inner edge, and a logged off-grid fraction, would remove
+the opportunity. Not implemented.
+
+\paragraph{Under-resolved steps.} Heun samples the noise only at a step's two ends. When
+the drift moves a point by more than the kernel radius in one substep (4.2 units per
+step against $\rho=0.15$ in that run), a step that leaves the grid sees half the noise,
+and the optimiser fits the scheme rather than the SDE. More substeps
+(\cfg{integrator.substeps}) and a kinetic weight that is not negligible against
+$1/(2\sobs^2)$ address it.
+
+\paragraph{A weak prior on the drift.} With $\sobs=0.005$ the data weight is
+$1/(2\sobs^2)=20000$ per landmark against a kinetic weight of 0.1 on a per-landmark mean;
+the detours above cost 0.09 of 1.97 (expected loss) and 11 of 1227 (stochastic LDDMM). In
+stochastic LDDMM the drift is a geodesic, and no such detour exists.
+
+\paragraph{Gradient spikes.} \cfg{train.grad\_clip} clips the global gradient norm before
+each step and logs the norm before clipping (\code{diag/grad\_norm}); set it above the
+norms of a healthy run.
+
+\paragraph{Partial scans with few correspondences.} Dense scans ($N\approx10^4$ vertices
+in 3D) with a handful of known landmarks, say five, and missing regions. The drift alone
+already handles them: the one-sided surface term
+(\cfg{loss.data\_kwargs: \{source\_to\_target\_weight: 0\}}) scores only how close each
+observed point is to the deformed template, so unobserved parts cost nothing, and
+\cfg{loss.landmark\_weight} adds the landmarks. The flow deforms all of space, so the
+template's unobserved parts are carried along diffeomorphically. The stochastic model
+would add the uncertainty of that completion, and it needs four things it does not have.
+\begin{enumerate}
+\item \emph{A likelihood without correspondence.} The stochastic LDDMM objective
+  (Section~\ref{sec:stochastic-lddmm}) bounds $\log p(S_i)$ only if the data term is a
+  normalised density. The one-sided Chamfer distance is not one, and noise learned through
+  it has no maximum-likelihood meaning. The Gaussian-mixture point-set model is one: each
+  observed point $s_j$ is drawn from a mixture centred on the deformed template's vertices,
+  \[
+    p(S_i\mid q_1)=\prod_{j=1}^{M_i}\frac1N\sum_{n=1}^{N}\mathcal N\bigl(s_j;\,q_{1,n},\,\sobs^2I\bigr),
+  \]
+  and it is partial by construction: a vertex with no data near it explains nothing and
+  costs nothing beyond the constant $\log N$. Not implemented.
+\item \emph{A guide without correspondence.} Eq.~\eqref{eq:guided} uses the likelihood
+  only through its gradient at the predicted endpoint $\hat q_1=\bar q_1+(x-\bar q_t)$: for
+  the landmark Gaussian, $S_i-\hat q_1=-\sobs^2\,\nabla D(\hat q_1)$ with
+  $D=-\log p(S_i\mid\cdot)$. Expanding any twice-differentiable $D$ to second order around
+  $\hat q_1$ and integrating over the remaining noise $\delta\sim\mathcal N(0,(1-t)G)$ gives
+  \[
+    \nabla_x\log h(t,x)\approx-\bigl(I+(1-t)\,H\,G(x)\bigr)^{-1}g,\qquad
+    g=\nabla D(\hat q_1),\quad H\approx\nabla^2D(\hat q_1),
+  \]
+  which is eq.~\eqref{eq:guided} for $H=I/\sobs^2$. For the mixture,
+  $-\sobs^2g_n=\sum_j w_{jn}\,(s_j-\hat q_{1,n})$ with the soft assignments
+  $w_{jn}\propto\exp\bigl(-|s_j-\hat q_{1,n}|^2/2\sobs^2\bigr)$, normalised over $n$, and the
+  Gauss--Newton curvature is block-diagonal, $H_n=\bigl(\sum_jw_{jn}\bigr)I/\sobs^2$: a
+  vertex is pulled towards the observed points it explains, as strongly as it explains
+  them, and a vertex in a missing region ($H_n=0$) moves only through the noise's
+  correlation with observed ones. Since
+  $\Sigma^\top(I+cHG)^{-1}=(I_J+c\,\Sigma^\top H\Sigma)^{-1}\Sigma^\top$, the control stays a
+  $J\times J$ system,
+  \[
+    u_i(t,x)=-\bigl(I_J+(1-t)\,\Sigma(x)^\top H\,\Sigma(x)\bigr)^{-1}\Sigma(x)^\top g .
+  \]
+  The assignments are re-estimated from the current state at every substep, as in EM, so
+  no correspondence is fixed in advance; the landmarks anchor them against mismatches
+  such as neighbouring fingers swapping. It relies on the drift bringing $\bar q_1$ close
+  to $S_i$, so that the assignments are local. Not implemented.
+\item \emph{Scale.} $10^4$ vertices in 3D are $ND=3\times10^4$ coordinates. The control
+  above, like the committed channel form, is a $J\times J$ system per path and substep; an
+  $ND\times ND$ one is out of the question. The kernel matrix $K\in\R^{N\times C}$, with
+  about $10^3$ centres for a grid covering a 3D shape, has $10^7$ entries per path and
+  substep, and the soft assignments add $N\times M_i$ distances (or their nearest
+  neighbours). That needs a GPU, and there is no GPU path.
+\item \emph{What the data pin down.} With a handful of landmarks, motion along the surface
+  is invisible to the likelihood: sliding a vertex within the surface barely changes the
+  one-sided distance or the mixture. The noise field's tangential part is then set by its
+  prior (smoothness, entropy), not by the data. The downward bias of the noise scale would
+  still apply, probably more so, as a partial scan carries less information than a labelled
+  shape: on the hands, training with the guided control ends at about a third of the data's
+  variance, also on data sampled from the model itself.
+\end{enumerate}
+
+\paragraph{Open.} The Jacobian-aware guidance of Section~\ref{sec:jacobian}; the grid
+penalty; staging \cfg{shared} $\to$ \cfg{per\_centre} $\to$ \cfg{per\_centre\_matrix}, which is
+manual; amortised controls for new shapes; the likelihood and guide without
+correspondence above; a GPU path.
+
+%======================================================================
+\section{Evaluation}\label{sec:evaluation}
+%======================================================================
+
+\paragraph{Validation} runs the drift alone (\cfg{noise.eval\_policy: zero}: no noise, no
+control). In a stochastic LDDMM run it therefore sits well above the training loss, which
+includes each shape's steering.
+
+\paragraph{Prior samples} (\code{generate.sample\_prior}) flow the template along fresh
+paths with no control: the model's shape distribution.
+
+\paragraph{The report} (\code{scripts/noise\_report.py}) compares, per landmark, the
+prior predictive covariance (the samples' covariance plus $\sobs^2I$) with the cohort's
+empirical covariance, and with the truth for a synthetic cohort. Two numbers: the trace
+ratio, and the affine-invariant distance
+\begin{equation}
+  d_{\mathrm{AI}}(P,Q) = \Bigl(\sum_j \log^2\mu_j\Bigr)^{1/2},\qquad \mu_j\ \text{the eigenvalues of}\ P^{-1}Q,
+\end{equation}
+zero for equal matrices and sensitive to size, shape and orientation. With a quotient,
+every covariance is taken after the linearised alignment at the mean, $P\,C\,P$, as the
+likelihood saw it. For a synthetic cohort the report also compares the learned local
+noise at the template's landmarks with the true one, and the floor ``data vs truth''
+says how far 40 shapes' own covariance already is from the truth.
+
+\paragraph{The synthetic check} (\code{scripts/synthesize\_cohort.py}) samples a cohort from a
+known model: zero drift and a designed \cfg{per\_centre\_matrix} field whose strength grows
+from $\lambda$ at the template's centroid to $\lambda(1+\text{growth})$ at its outermost
+landmark, with ellipses elongated tangentially (across the direction to the centroid) by
+the ratio \cfg{anisotropy} at unchanged total variance.
+
+%======================================================================
+\appendix
+\section{Where each piece lives}
+%======================================================================
+
+\begin{center}
+\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+Concept & Code & Configuration \\
+\midrule
+drift $v_\theta$ & \code{fields/time\_varying.py} & \cfg{field} \\
+SDE, time grid, control increment & \code{integrators/dynamics.py} & \cfg{integrator} \\
+Heun, Euler--Maruyama, reversible Heun & \code{integrators/} & \cfg{integrator.kind} \\
+noise fields, $c(x)$, $G$, $\Sigma^\top y$ & \code{noise\_fields/grid.py} & \cfg{noise} \\
+the noise at a substep's start & \code{noise.at}, \code{NoiseAt} (\code{noise\_fields/base.py}) & \\
+kernels & \code{noise\_fields/kernels.py} & \cfg{noise.kernel}, \cfg{radius} \\
+Brownian paths & \code{noise\_fields/path.py}, \code{sampler.py} & \cfg{noise.seed}, \cfg{mc\_samples} \\
+smoothness prior & \code{KernelGridNoise.smoothness} & \cfg{noise.smoothness} \\
+entropy loss, its domain & \code{KernelNoise.entropy}, \code{entropy\_nodes} & \cfg{noise.entropy} \\
+open-loop, guided controls & \code{controls/} & \cfg{control}, \cfg{refresh\_every} \\
+Gaussian likelihood & \code{losses/data\_terms.py} (\code{GaussianData}) & \cfg{loss.data\_name}, \cfg{sigma} \\
+shape space & \code{losses/quotient.py} & \cfg{loss.quotient} \\
+objective, Monte Carlo, clipping & \code{registration/stepper.py} & \cfg{loss.objective}, \cfg{train.grad\_clip} \\
+rules between the blocks & \code{config.py} (\code{ExperimentCfg.validate}) & \\
+report, synthetic data, alignment & \code{scripts/} & \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{thebibliography}{9}
+
+\bibitem{amor}
+B.~Ben~Amor, S.~Arguill\`ere, L.~Shao.
+ResNet-LDDMM: advancing the LDDMM framework using deep residual networks.
+\emph{IEEE Transactions on Pattern Analysis and Machine Intelligence}, 2023.
+
+\bibitem{ipmi}
+A.~Arnaudon, D.~D.~Holm, A.~Pai, S.~Sommer.
+A stochastic large deformation model for computational anatomy.
+\emph{Information Processing in Medical Imaging (IPMI)}, 2017.
+
+\bibitem{arhoso}
+A.~Arnaudon, D.~D.~Holm, S.~Sommer.
+A geometric framework for stochastic shape analysis.
+\emph{Foundations of Computational Mathematics}, 2019.
+
+\bibitem{kunitaflows}
+S.~Sommer, G.~Yang, E.~L.~Baker.
+Stochastics of shapes and Kunita flows.
+
+\bibitem{kunita}
+H.~Kunita.
+\emph{Stochastic Flows and Stochastic Differential Equations}.
+Cambridge University Press, 1990.
+
+\bibitem{kidger}
+P.~Kidger, J.~Foster, X.~Li, T.~Lyons.
+Efficient and accurate gradients for neural SDEs.
+\emph{Advances in Neural Information Processing Systems}, 2021.
+
+\bibitem{delyonhu}
+B.~Delyon, Y.~Hu.
+Simulation of conditioned diffusion and application to parameter estimation.
+\emph{Stochastic Processes and their Applications}, 2006.
+
+\bibitem{schauer}
+M.~Schauer, F.~van der Meulen, H.~van Zanten.
+Guided proposals for simulating multi-dimensional diffusion bridges.
+\emph{Bernoulli}, 2017.
+
+\bibitem{bffg}
+F.~van der Meulen, M.~Schauer.
+Backward filtering forward guiding (see the Kunita-flows paper above for its use on
+shapes).
+
+\end{thebibliography}
+
+\end{document}
