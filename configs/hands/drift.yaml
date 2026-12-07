@@ -1,0 +1,39 @@
+# Hands cohort, deterministic baseline: one unconditioned ResNet drift for all 40
+# hands, stepped with Heun. noise.yaml is the same run with Eulerian noise; the two
+# differ only in the noise block and output_dir, so their val curves (the drift
+# alone) compare directly.
+#
+# From the repository root:
+#   python -m src.resnet_lddmm.resnet_flow.cli configs/hands/drift.yaml
+#   python -m src.resnet_lddmm.resnet_flow.cli configs/hands/noise.yaml
+#   python -m src.resnet_lddmm.resnet_flow.compare outputs/hands/drift outputs/hands/noise --out outputs/hands/compare.png
+
+source: data/hands_npy                  # cohort: every .npy in the folder
+target: data/hands_npy/hand_1.npy       # the template the drift deforms
+output_dir: outputs/hands/drift
+dim: 2
+
+field:
+  kind: time_varying
+  num_steps: 10                         # K
+  width: 64
+
+integrator:
+  kind: heun
+
+loss:
+  data_name: l2                         # the hands are in correspondence
+  sigma: 0.05
+  kinetic_weight: 0.1
+  subsample_M: 0                        # 56 landmarks: no subsampling
+
+train:
+  mode: cohort
+  steps: 2000
+  batch: 40                             # the whole cohort every step
+  lr: 1.0e-3
+  seed: 0
+  log_every: 50
+  val_every: 100                        # eval-mode loss -> loss_logs/val_history.jsonl
+  save_every: 500
+  export_shapes: 4

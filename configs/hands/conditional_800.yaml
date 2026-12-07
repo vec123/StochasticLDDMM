@@ -1,0 +1,45 @@
+# Deterministic conditional cohort, auto-decoder style: the mean hand -> 800 hands,
+# one learned code z_i per hand and one drift v_θ(t, x, z_i) shared by all. No noise
+# block, so the flow is the drift alone.
+#
+# The 800 hands are sampled from the real hands' fitted mixing model (0.89 of the
+# cohort's variance), flowed from the aligned Procrustes mean, which is the template:
+#   python scripts/synthesize_fitted.py "outputs/hands/variational_mixing copy" --n 800 --out data/hands_fitted_800
+#
+# From the repository root:
+#   python -m src.resnet_lddmm.resnet_flow.cli configs/hands/conditional_800.yaml
+
+source: data/hands_fitted_800/shapes
+target: data/hands_fitted_800/template.npy   # the mean hand
+output_dir: outputs/hands/conditional_800
+dim: 2
+
+field:
+  kind: time_varying
+  num_steps: 10                         # K
+  width: 128                            # one network for 800 deformations
+
+integrator:
+  kind: heun
+
+code:
+  kind: auto_decoder                    # a free code per hand, no encoder
+  n_z: 16                               # PCA needs 10 modes for 99% of the hands
+
+loss:
+  data_name: l2                         # the hands are in correspondence
+  sigma: 0.01                           # tight: each hand is fitted individually
+  kinetic_weight: 0.1
+  code_reg_weight: 1.0e-5               # L2 on the whole table (800 x n_z), every step
+  subsample_M: 0
+
+train:
+  mode: cohort
+  steps: 5000
+  batch: 100                            # each code is updated every 8 steps on average
+  lr: 1.0e-3
+  seed: 0
+  log_every: 100
+  val_every: 0                          # deterministic: val would repeat the train loss
+  save_every: 1000
+  export_shapes: 4

@@ -1,0 +1,35 @@
+# Deterministic pairwise registration: the Procrustes mean hand -> one hand. Pair
+# mode deforms `source` onto `target`; no noise block, so the flow is the drift
+# alone. hand_36 is the aligned hand farthest from the mean.
+#
+# From the repository root:
+#   python -m src.resnet_lddmm.resnet_flow.cli configs/hands/pair_mean.yaml
+
+source: data/hands_aligned/template.npy        # the mean hand (scripts/align_hands.py)
+target: data/hands_aligned/shapes/hand_36.npy
+output_dir: outputs/hands/pair_mean
+dim: 2
+
+field:
+  kind: time_varying
+  num_steps: 10                         # K
+  width: 64
+
+integrator:
+  kind: heun
+
+loss:
+  data_name: l2                         # mean and hands share landmark indices
+  sigma: 0.01                           # tighter than cohort runs: one pair to fit
+  kinetic_weight: 0.1
+  subsample_M: 0
+
+train:
+  mode: pair
+  steps: 4000
+  batch: 1
+  lr: 1.0e-3
+  seed: 0
+  log_every: 500
+  val_every: 0
+  save_every: 1000

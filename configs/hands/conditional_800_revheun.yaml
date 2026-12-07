@@ -1,0 +1,50 @@
+# conditional_800_codelr.yaml with reversible Heun and torchsde's reversible adjoint in
+# place of Heun; everything else is the same, so the two runs compare directly.
+#
+#   integrator   reversible_heun, adjoint: true -- exact gradients that recompute the
+#                forward pass backwards instead of storing it. A different scheme from
+#                heun (same order, a different discrete map), so the weights are not
+#                interchangeable with conditional_800_codelr's
+#
+# From the repository root:
+#   python -m src.resnet_lddmm.resnet_flow.cli configs/hands/conditional_800_revheun.yaml
+#   python scripts/heldout_codes.py outputs/hands/conditional_800_revheun \
+#       data/hands_fitted_800_heldout/shapes --checkpoint <best>
+#   python scripts/plot_latents.py outputs/hands/conditional_800_revheun --checkpoint <best>
+
+source: data/hands_fitted_800/shapes
+target: data/hands_fitted_800/template.npy   # the mean hand
+output_dir: outputs/hands/conditional_800_revheun
+dim: 2
+
+field:
+  kind: time_varying
+  num_steps: 10                         # K
+  width: 128
+
+integrator:
+  kind: reversible_heun
+  adjoint: true
+
+code:
+  kind: auto_decoder
+  n_z: 16
+  lr: 3.0e-3                            # the codes' own learning rate
+
+loss:
+  data_name: l2
+  sigma: 0.01
+  kinetic_weight: 0.1
+  code_reg_weight: 1.0e-3               # L2 on the whole table (800 x n_z), every step
+  subsample_M: 0
+
+train:
+  mode: cohort
+  steps: 5000
+  batch: 100
+  lr: 1.0e-3                            # the drift
+  seed: 0
+  log_every: 100
+  val_every: 0
+  save_every: 500                       # pick the best checkpoint on all 800 hands
+  export_shapes: 4
