@@ -1,10 +1,10 @@
 # Stochastic ResNet-LDDMM: architecture and implementation plan
 
-Status (2026-09-26, branch `phase1-realization`): Phase 1 done; Phase 2 done (the
-noise primitives, `resnet_flow/noise_fields/`); integrators done and wired into the
-flow (`resnet_flow/integrators/`, Phase 3 note), noise not yet trained with; Phase 6
-done (the flow is dimension-agnostic). The package layout now follows
-[architecture_plan.md](architecture_plan.md), which supersedes §3 below. Phase 0: git and golden regression tests done; the
+Status (2026-09-26, branch `phase1-realization`): Phases 1, 2, 3 and 6 done; Phase 4
+done (stochastic training) but for the equivariance terms' `drift_only`; Phase 7 built
+(stochastic LDDMM model with learned noise fields, closed-loop controls), not yet fitted.
+The package layout follows [architecture_plan.md](architecture_plan.md), which
+supersedes §3 below. Phase 0: git and golden regression tests done; the
 `jacobian_determinants` fix is still open.
 Scope: add Eulerian (Kunita / Holm) noise to the existing neural-network flow.
 Out of scope: momentum (q, p) dynamics and stochastic EPDiff shooting. The drift stays
@@ -382,11 +382,17 @@ Objective: `E_W[ D(φ^W · T, S) / (2σ²) ] + kinetic`, estimated by Monte Carl
    `loss.objective`, `assembly.build_noise` / `build_integrator`, and the rules in
    `NoiseCfg` / `IntegratorCfg` / `ExperimentCfg.validate()`. Tested in
    `tests/test_stochastic_config.py`. The sampler is built with item 2.
-2. **Stepper.** Steppers own a `PathSampler`. In `_values`:
-   `path = sampler.sample(flow.path_spec(B·M))`, then `phi = flow.realize(code⊗M, path)`.
-   `stepper.train()` / `eval()` switch the sampler's policy (four-method protocol).
-3. **Monte Carlo.** Support `mc_samples: M` and `antithetic` pairs. Repeat the sample
-   points and weights to `B·M` explicitly; the data term averages over M.
+2. **Stepper.** **Done.** The stepper owns a `PathSampler` (`assembly.build_path_sampler`,
+   seeded by `noise.seed`, else `train.seed`). `stepper.train()` / `eval()` switch its
+   policy; `train.val_every` now runs the eval-mode pass and logs it to
+   `loss_logs/val_history.jsonl`.
+3. **Monte Carlo.** **Done, as a loop rather than a B·M batch:** each step draws M
+   paths (antithetic: `W, −W` pairs), realises and scores the flow once per path, and
+   averages the loss values. Every consumer (exporters, loss-term contexts) keeps
+   seeing one row per shape; `last_phi` / `last_result` are the first path's.
+   Hands configs: `configs/hands/drift.yaml`, `noise.yaml`; compare runs with
+   `python -m src.resnet_lddmm.resnet_flow.compare`. Tested in
+   `tests/test_stochastic_training.py`.
 4. **Term policy.**
    - Equivariance and flow-rotation terms use `phi.drift_only()`: they fix gauge and
      equivariance of the drift, and noise only adds variance to them.
@@ -461,42 +467,96 @@ The original sketch follows.
 
 **Exit:** deterministic cohort registration of `data/hands_npy` (40 shapes × 56 landmarks, 2D).
 
-### Phase 7: variational cohort model (learns the noise)
+### Phase 7: stochastic LDDMM cohort model (learns the noise)
+
+**Built; not yet fitted.** The goal: learn the drift AND where and in which direction
+the shapes vary -- the noise field -- from a cohort (the 40 hands).
 
 **Model.**
 
-- The prior is the drift `v_θ` plus noise `σ_λ`. The drift is unconditioned: it carries
-  the population's mean deformation of the template.
-- The posterior for shape i is the same flow, with its Brownian path shifted by an
-  open-loop control `h_i ∈ ℝ^{K×J}`: `ΔW_k ← ΔW_k + h_{i,k} · dt`.
-- Girsanov gives `KL_i = ½ Σ_k ‖h_{i,k}‖² dt`.
-- `ELBO_i = E_W[ log p(S_i | φ^{W+h_i}_1 · T) ] − KL_i`.
+- Prior: dφ = v_θ(t, φ) dt + σ_λ(φ) ∘ dW, one unconditioned drift for all shapes.
+- Posterior of shape i: the same SDE with its path steered, dW → u_i(t, φ_t) dt + dW.
+  The integrators apply the control per substep (ΔW + u·h, u evaluated at the
+  substep's start) and report ½∫|u|² dt per shape (`Trajectory.control_energy`).
+- Loss per shape = −ELBO: |S_i − φ₁(T)|²/(2σ_obs²) (`data_name: gaussian`, summed
+  over landmarks) + ½∫|u_i|² dt (`control_kl`, weight 1). Monte Carlo over
+  `mc_samples` paths. Kinetic energy stays as a prior on the drift.
 
-The integrators do not change: a control is just a shifted path.
+**Why the controls are closed-loop.** An open-loop control u_i(t) only shifts the
+noise, so each shape's posterior keeps the prior's full spread; the likelihood charges
+that spread and the ELBO shrinks λ. In the linear-Gaussian limit it estimates
+λ² = σ_obs|r| − σ_obs² instead of r² − σ_obs², and λ = 0 if σ_obs is learned too.
+`control.kind: guided` (`controls/guided.py`) uses the Doob-transform approximation
+u = σ(x)ᵀ[(1−t)σσᵀ + σ_obs²I]⁻¹[(S − x̄₁) − (x − x̄_t)], x̄ the drift-only path, plus a
+learned per-shape open-loop correction. `tests/test_stochastic_lddmm.py` checks it is the
+exact posterior in the linear-Gaussian case (loss = −log p(S) within 2%), and that the
+best open-loop control pays the predicted gap.
 
-1. `ControlSource` ABC and `AutoDecoderControls` (a zero-initialised table
-   `[num_shapes, K, J]`), reusing the `AutoDecoderCodes` machinery.
-2. The realisation accepts a control and uses `path.shifted(h)`.
-3. A `control_kl` loss term. Its weight is fixed at 1 for a proper ELBO.
-4. **Observation model (decision needed).** The data term must be a Gaussian
-   log-likelihood: a sum over points (not the current mean), rescaled by `N_full/N_sub`
-   under subsampling, with σ_obs fixed or learnable. With today's mean reduction, the
-   balance between KL and data depends on the number of points.
-5. **Validation rules.**
-   - `objective: variational` requires `code.kind: none` for the drift. Otherwise
-     per-shape variation leaks into the conditioned drift, which the KL doesn't charge,
-     and λ collapses to 0.
-   - `direction: forward`.
-   - `control.kind` must not be `none`.
-   - `noise.learn` is allowed.
-6. **Validation.** First, sample a synthetic cohort from a known (v, λ) and check that λ
-   is recovered (the papers' own test). Then fit the hands data: inspect the estimated λ
-   and compare prior samples with the data.
-7. **Amortised controls.** An encoder head predicts h (`EncoderCodes` with `n_z = K·J`).
-   Registering a new shape means optimising h with the KL (a MAP estimate), which
-   replaces `cohort.infer`'s code optimisation.
+**Noise fields learned.** `noise.amplitudes`: `shared` (one λ), `per_centre` (where),
+`per_centre_matrix` (where and in which direction: a lower-triangular factor per centre,
+local covariance A_c = L_cL_cᵀ, an ellipse of any orientation). `per_channel` only
+expresses anisotropy along the coordinate axes. `noise.smoothness` adds a neighbour
+prior Σ|θ_c − θ_c'|² over the grid, so centres the data do not reach follow their
+neighbours.
 
-**Exit:** λ recovered on synthetic data; a fitted model of the hands data.
+**Shape space** (`loss.quotient`, `losses/quotient.py`): `none` (the shipped configs),
+`translation` or `rigid`. The residual loses its components along the orbit through S_i
+before the data term, |P(S_i − φ₁)|²/(2σ_obs²), P = I − UUᵀ, linearised at S_i (exact for
+translation, first order for rotation); the guided control uses the same P and stays the
+exact posterior for a constant σ (`tests/test_stochastic_lddmm.py`). There is no scale
+(`similarity`) quotient: removing the target's scale direction leaves the model's own
+shape, so the loss is proportional to the model's size and the drift shrank the
+synthetic hands to a point (0.31 → 0.001) within 1000 steps. The tests now check that
+the data term of a scaled prediction is smallest near scale 1.
+
+**Entropy loss** (`noise.entropy`): −∫_Ω log det σ(x)σ(x)ᵀ dx by the midpoint rule, Ω the
+band within one kernel radius of the shapes' landmarks (`entropy_nodes`); over the whole
+box the noise where no shape goes would grow without bound. A prior that rewards noise.
+
+**KL, Itô.** The control KL ½∫|w|² dt is the Itô KL between the posterior and the
+prior: they share σ, so the Itô correction cancels and the drift difference σw lies in
+the range of σ (the Cameron–Martin condition) by construction.
+
+**Gradient clipping** (`train.grad_clip`): a global-norm clip against one bad step, the
+norm before clipping logged as `diag/grad_norm`. The first hands run diverged within
+50 steps (norm 190 → 1.3e6) and never recovered.
+
+**Rules** (`ExperimentCfg.validate`): stochastic_lddmm needs noise, a control, EM or Heun,
+`code.kind: none` (a per-shape code would explain each shape for free and λ would
+collapse), `data_name: gaussian`, forward direction, no subsampling, no augmentation or
+pose. `noise.learn` needs stochastic_lddmm; a control needs stochastic_lddmm.
+
+**Data and tools.**
+- `scripts/align_hands.py`: generalised Procrustes (similarity) → `data/hands_aligned/`
+  with the Procrustes-mean `template.npy`.
+- `scripts/synthesize_cohort.py`: a synthetic cohort from a KNOWN field (zero drift;
+  noise growing away from the centroid, ellipses elongated tangentially) →
+  `data/hands_synthetic/` with `truth.npz`.
+- `scripts/noise_report.py RUN`: learned map vs truth, per-landmark covariance
+  ellipses model vs data (vs truth), prior samples vs cohort, and `report.json`
+  (variance ratio, affine-invariant covariance distance).
+- `configs/hands/synthetic.yaml` (the check), `configs/hands/stochastic_lddmm.yaml` (the
+  hands); identical but for the data.
+
+**Exit.** On the synthetic cohort, "local noise at the template, model vs truth"
+approaches the floor "data vs truth"; then fit the hands and compare the per-landmark
+covariances.
+
+**Open, from checking against the theory.**
+- The guided control assumes the drift carries a deviation to T unchanged
+  (Φ(T,t) = I). IPMI flows the current state forward, guided proposals propagate
+  through the linearised drift. A drift that expands or contracts makes the gain
+  wrong (up to 3.5× for the `noise` run's drift): a looser bound, λ biased low. Fix:
+  per-point Φ(T,t) along the drift-only path, the covariance built backwards from T.
+- The noise is zero outside the grid, so a drift can park the shape there. Fix: a
+  penalty on landmarks leaving it.
+- `objective: expected` is not a likelihood: it charges all variance, so the drift
+  learns to suppress the noise (the `noise` run grows the hand 2.6× and shrinks it
+  back). It stays for fitting a drift under fixed noise, not for learning the noise.
+
+**Open.** Staging shared → per_centre → per_centre_matrix is manual (the noise
+parameters change shape, so only `parts: [flow]` carries over); amortised controls for
+new shapes; a GPU path (a guided step is ~0.8 s on the CPU for 40 hands).
 
 ### Phase 8: later / optional
 
@@ -526,7 +586,7 @@ noise:
   margin: null            # grid extends this far past the centering domain; null = 2·radius
   amplitude: 0.02         # initial λ (required)
   amplitudes: shared      # shared | per_direction | per_centre | per_channel
-  learn: false            # true only with loss.objective: variational (Phase 7)
+  learn: false            # true only with loss.objective: stochastic_lddmm (Phase 7)
   seed: null              # path sampler seed; null = train.seed
   mc_samples: 1
   antithetic: false       # (W, −W) pairs; needs an even mc_samples
@@ -540,7 +600,7 @@ integrator:
   adjoint: false          # reversible_heun
 
 loss:
-  objective: expected     # expected (Phase 4) | variational (Phase 7, not implemented)
+  objective: expected     # expected (Phase 4) | stochastic_lddmm (Phase 7)
 
 control:                  # Phase 7
   kind: none              # none | auto_decoder | encoder
