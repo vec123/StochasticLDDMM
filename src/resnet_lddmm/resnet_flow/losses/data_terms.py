@@ -9,6 +9,7 @@ import torch
 import torch.nn as nn
 from torch import Tensor
 
+from src.resnet_lddmm.resnet_flow.losses.quotient import QUOTIENTS, orbit_basis, project_out
 
 
 class RegistrationLoss(nn.Module, abc.ABC):
@@ -395,6 +396,34 @@ class L2Data(DataTerm):
         return per_point_losses.mean()
 
 
+class GaussianData(L2Data):
+    """Squared error SUMMED over the landmarks, averaged over the shapes.
+
+    With the composer's weight 1/(2 loss.sigma²) this is −log p(S | φ(T)) per shape
+    (up to a constant) for isotropic Gaussian observation noise σ_obs = loss.sigma:
+    the likelihood of the stochastic_lddmm objective. The sum matters there, unlike in
+    L2Data's mean: the KL of a shape's path control is charged once per shape, so
+    the data side must count every landmark for the two to trade off correctly.
+
+    With a ``quotient`` other than "none" the shape's class is scored instead of its
+    placement (loss.quotient): the residual first loses its translation / rotation /
+    scale components at the target (losses/quotient.py).
+    """
+
+    def __init__(self, quotient: str = "none"):
+        super().__init__()
+        if quotient not in QUOTIENTS:
+            raise ValueError(f"quotient must be one of {QUOTIENTS}, got {quotient!r}")
+        self.quotient = quotient
+
+    def forward(self, pred, target, pred_w=None, tgt_w=None, normals=None, per_point=False):
+        residual = project_out(pred - target, orbit_basis(target, self.quotient))
+        per_point_losses = residual.pow(2).sum(-1)  # [B, N]
+        if per_point:
+            return per_point_losses
+        return per_point_losses.sum(-1).mean()
+
+
 class NullData(DataTerm):
     """No-op data term: always zero, contributes no gradient.
 
@@ -545,7 +574,7 @@ class FieldWeightedCDData(TwoSidedDataTerm):
 
     field_name/field_source themselves are NOT read here -- see ChamferSideCfg's
     docstring for why. They are kept as plain attributes (set below) purely so
-    runner._add_field_weighted_chamfer can read them back off the already-built,
+    assembly._add_field_weighted_chamfer can read them back off the already-built,
     already-validated data term instead of re-parsing the raw config dict.
     """
 
@@ -619,7 +648,7 @@ class FieldWeightedCDData(TwoSidedDataTerm):
             pred_w: [B, N] per-source-point precision multiplier (source_to_target
                 direction), or None for a constant field. Supplied by
                 UnidirectionalMappingError once a field is resolved -- see
-                field_weights.resolve_point_weight_field.
+                losses.field_weights.resolve_point_weight_field.
             tgt_w: [B, M] per-target-point precision multiplier (target_to_source
                 direction), or None.
             normals: ignored (kept for protocol compatibility)

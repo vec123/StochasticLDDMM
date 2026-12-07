@@ -27,6 +27,7 @@ Registry.register("field", "equivariant_stationary", "src.resnet_lddmm.resnet_fl
 # STEPS T9: DataTerm + CDData + L2Data + EMDData
 Registry.register("data_term", "chamfer", "src.resnet_lddmm.resnet_flow.losses.data_terms:CDData")
 Registry.register("data_term", "l2", "src.resnet_lddmm.resnet_flow.losses.data_terms:L2Data")
+Registry.register("data_term", "gaussian", "src.resnet_lddmm.resnet_flow.losses.data_terms:GaussianData")
 Registry.register("data_term", "emd", "src.resnet_lddmm.resnet_flow.losses.data_terms:EMDData")
 
 # Explicit opt-out: always zero, no gradient. For landmark-only runs (loss.
@@ -90,3 +91,7 @@ Registry.register("integrator", "identity", "src.resnet_lddmm.resnet_flow.integr
 # Noise fields: the spatial part sigma of the Eulerian noise.
 Registry.register("noise", "none", "src.resnet_lddmm.resnet_flow.noise_fields.none:NoNoise")
 Registry.register("noise", "kernel_grid", "src.resnet_lddmm.resnet_flow.noise_fields.grid:KernelGridNoise")
+
+# Path controls: the path posterior of loss.objective: stochastic_lddmm.
+Registry.register("control", "open_loop", "src.resnet_lddmm.resnet_flow.controls.open_loop:OpenLoopControl")
+Registry.register("control", "guided", "src.resnet_lddmm.resnet_flow.controls.guided:GuidedControl")

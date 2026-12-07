@@ -21,12 +21,13 @@ from src.resnet_lddmm.resnet_flow import registrations  # side effect: registers
 from src.resnet_lddmm.resnet_flow.codes import SELF_POSING_KINDS
 from src.resnet_lddmm.resnet_flow.config import CENTERING_DOMAINS, ExperimentCfg
 from src.resnet_lddmm.resnet_flow.data import load_cohort, load_pair, spatial_dim
-from src.resnet_lddmm.resnet_flow.field_weights import resolve_point_weight_field
+from src.resnet_lddmm.resnet_flow.device import DeviceLoader, resolve_device
+from src.resnet_lddmm.resnet_flow.losses.field_weights import resolve_point_weight_field
 from src.resnet_lddmm.resnet_flow.flow import Flow
 from src.resnet_lddmm.resnet_flow.io import export_shape
 from src.resnet_lddmm.resnet_flow.landmarks import build_landmark_term_kwargs
 from src.resnet_lddmm.resnet_flow.losses import BidirectionalMappingError, UnidirectionalMappingError
-from src.resnet_lddmm.resnet_flow.noise_fields import make_kernel
+from src.resnet_lddmm.resnet_flow.noise_fields import PathSampler, entropy_nodes, make_kernel
 from src.resnet_lddmm.resnet_flow.poses import TRANSLATING_KINDS
 from src.resnet_lddmm.resnet_flow.registration.stepper import Registration
 
@@ -304,10 +305,31 @@ def build_noise(cfg):
         amplitude=noise_cfg.amplitude,
         amplitudes=noise_cfg.amplitudes,
         learn=noise_cfg.learn,
+        channels=noise_cfg.channels,
+        seed=next((s for s in (noise_cfg.seed, cfg.train.seed) if s is not None), 0),
     )
     print(f"[noise] {noise_cfg.kind}: {noise.num_centres} centres, "
           f"J = {noise.channels} Brownian channels")
     return noise
+
+
+def build_path_sampler(cfg):
+    """cfg.noise -> the PathSampler training draws Brownian paths from; None without noise.
+
+    Seeded with noise.seed, else train.seed, so a seeded run draws the same paths
+    every time. Its generator is private: switching noise on leaves every other
+    random draw of the run (initialisation, subsampling, batches) unchanged.
+
+    Args:
+        cfg: ExperimentCfg
+
+    Returns:
+        PathSampler, or None for noise.kind "none"
+    """
+    if cfg.noise.kind == "none":
+        return None
+    seed = cfg.noise.seed if cfg.noise.seed is not None else cfg.train.seed
+    return PathSampler(seed, eval_policy=cfg.noise.eval_policy)
 
 
 def build_integrator(cfg):
@@ -346,6 +368,7 @@ def build_flow(cfg):
         noise=build_noise(cfg),
         num_steps=cfg.field.num_steps,
         substeps=cfg.integrator.substeps,
+        last_substeps=cfg.integrator.last_substeps,
     )
 
 
@@ -692,27 +715,17 @@ def build(cfg: ExperimentCfg):
                 "its cost terms are constant and 'pre' changes nothing."
             )
 
-    # The flow builds with noise, but the stepper does not draw Brownian paths yet:
-    # it realises every step with path=None, so a noisy config would train the
-    # drift alone while reading as stochastic. Lifted once the stepper owns a
-    # PathSampler.
-    if cfg.noise.kind != "none":
-        raise NotImplementedError(
-            f"noise.kind={cfg.noise.kind!r} builds, but training does not sample "
-            f"Brownian paths yet, so it would fit the drift alone. Train with "
-            f"noise.kind: none for now; the integrator block already applies."
-        )
-
     # Conditioning + field, noise and integrator (Identity when the config freezes
     # the flow). Shared verbatim with apply, which rebuilds this same module to load
     # a checkpoint into.
     flow = build_flow(cfg)
 
-    # Registry.create: data term and isometry loss (shared)
-    data_term = Registry.create(
-        "data_term", cfg.loss.data_name,
-        **cfg.loss.data_kwargs
-    )
+    # Registry.create: data term and isometry loss (shared). The Gaussian likelihood
+    # also takes loss.quotient, which the guided control shares (build_control).
+    data_kwargs = dict(cfg.loss.data_kwargs)
+    if cfg.loss.data_name == "gaussian":
+        data_kwargs["quotient"] = cfg.loss.quotient
+    data_term = Registry.create("data_term", cfg.loss.data_name, **data_kwargs)
     iso_loss = Registry.create(
         "iso_loss", "isometry",
         loss_type=cfg.loss.isometry_type,
@@ -742,6 +755,14 @@ def build(cfg: ExperimentCfg):
         LossTerm("isometry", weight=cfg.loss.isometry_weight),
         *extra_terms,
     ]
+    # The stochastic_lddmm objective's KL, at weight 1 so the loss stays minus the
+    # ELBO, and the neighbour prior on per-centre noise amplitudes.
+    if cfg.control.kind != "none":
+        terms.append(LossTerm("control_kl", weight=1.0))
+    if cfg.noise.smoothness > 0:
+        terms.append(LossTerm("noise_smoothness", weight=cfg.noise.smoothness))
+    if cfg.noise.entropy > 0:
+        terms.append(LossTerm("noise_entropy", weight=cfg.noise.entropy))
     composer = LossComposer(terms)
 
     # Build augmentation (shared across pair/cohort)
@@ -774,6 +795,17 @@ def build(cfg: ExperimentCfg):
         loader = OneBatchLoader((template, target))
         num_shapes = 1
 
+    # The entropy loss integrates over the band around the shapes (entropy_nodes).
+    if cfg.noise.entropy > 0:
+        shapes = [template] + (cohort if cfg.train.mode == "cohort" else [target])
+        D = template.points.shape[-1]
+        nodes, cell = entropy_nodes(torch.cat([s.points.reshape(-1, D) for s in shapes]),
+                                    radius=cfg.noise.radius, spacing=cfg.noise.spacing / 2,
+                                    domain=CENTERING_DOMAINS[cfg.centering])
+        flow.noise.set_entropy_domain(nodes, cell)
+        print(f"[noise] entropy over {nodes.shape[0]} nodes within {cfg.noise.radius:g} "
+              f"of the shapes")
+
     mapping_error = build_mapping_error(cfg, reference.points.shape[1])
     if cfg.train.mode != "cohort":
         _add_field_weighted_chamfer(cfg, template, target, transform, mapping_error, data_term)
@@ -782,21 +814,84 @@ def build(cfg: ExperimentCfg):
     code_source = build_code_source(cfg.code, num_shapes=num_shapes,
                                     pose=build_pose_source(cfg.code.pose, num_shapes=num_shapes))
 
-    # Two param groups: weight decay on the flow only. Decaying a pose would pull
-    # it toward the identity rather than regularise it, and pose bounds already
-    # constrain those parameters; codes are regularised through the composer.
-    optimizer = torch.optim.Adam([
-        {"params": list(flow.parameters()), "weight_decay": cfg.loss.weight_decay},
-        {"params": list(code_source.parameters()), "weight_decay": 0.0},
-    ], lr=cfg.train.lr)
+    control = build_control(cfg, flow, num_shapes)
+    loader = _to_device(cfg, loader, flow, code_source, control, data_term, iso_loss,
+                        mapping_error, *loss_terms.values())
+    optimizer = torch.optim.Adam(_param_groups(cfg, flow, code_source, control),
+                                 lr=cfg.train.lr)
 
     stepper = Registration(flow, code_source, data_term, mapping_error, composer, optimizer,
                            iso_loss=iso_loss, augmentation=augmentation,
                            use_encoder_pose=use_encoder_pose, loss_terms=loss_terms,
-                           save_full=cfg.loss.save_full)
+                           save_full=cfg.loss.save_full, sampler=build_path_sampler(cfg),
+                           mc_samples=cfg.noise.mc_samples, antithetic=cfg.noise.antithetic,
+                           control=control, grad_clip=cfg.train.grad_clip)
 
     _dump_config(cfg, "cohort" if cfg.train.mode == "cohort" else "pair")
     return stepper, loader, transform
+
+
+def _to_device(cfg, loader, *components):
+    """cfg.device -> the components moved there and the loader wrapped to deliver there.
+
+    Before the optimizer is created, so it holds the moved parameters. On the CPU this
+    does nothing at all: the loader comes back as it was.
+    """
+    device = resolve_device(cfg.device)
+    if device.type == "cpu":
+        return loader
+    for component in components:
+        if component is not None and hasattr(component, "to"):
+            component.to(device)
+    print(f"[device] {device} ({torch.cuda.get_device_name(device)})")
+    return DeviceLoader(loader, device)
+
+
+def build_control(cfg, flow, num_shapes):
+    """cfg.control -> the PathControl of the path posterior; None for kind "none".
+
+    Args:
+        cfg: ExperimentCfg
+        flow: the built Flow (its K and noise channels size the control table)
+        num_shapes: rows of the per-shape table; the cohort size
+
+    Returns:
+        PathControl, or None
+    """
+    if cfg.control.kind == "none":
+        return None
+    kwargs = {"num_shapes": num_shapes, "steps": flow.num_steps,
+              "channels": flow.noise.channels}
+    if cfg.control.kind == "guided":
+        kwargs.update(obs_sigma=cfg.loss.sigma, correction=cfg.control.correction,
+                      quotient=cfg.loss.quotient, refresh_every=cfg.control.refresh_every)
+    return Registry.create("control", cfg.control.kind, **kwargs)
+
+
+def _param_groups(cfg, flow, code_source, control):
+    """The optimizer's parameter groups: the drift, then what else is learned.
+
+    Weight decay on the drift only. Decaying a pose would pull it toward the
+    identity rather than regularise it (pose bounds already constrain it), codes
+    are regularised through the composer, and decay would pull learned noise
+    amplitudes and path controls toward 0 -- the prior has its own terms for that
+    (control_kl, noise_smoothness). The noise, the codes and the controls take their
+    own learning rates. Groups without parameters are left out, so a deterministic
+    run's optimizer is exactly [drift, codes].
+    """
+    groups = [{"params": list(flow.field.parameters()), "weight_decay": cfg.loss.weight_decay}]
+    noise_params = [p for p in flow.noise.parameters() if p.requires_grad]
+    if noise_params:
+        groups.append({"params": noise_params, "weight_decay": 0.0,
+                       "lr": cfg.noise.lr or cfg.train.lr})
+    groups.append({"params": list(code_source.parameters()), "weight_decay": 0.0,
+                   "lr": cfg.code.lr or cfg.train.lr})
+    if control is not None:
+        control_params = [p for p in control.parameters() if p.requires_grad]
+        if control_params:
+            groups.append({"params": control_params, "weight_decay": 0.0,
+                           "lr": cfg.control.lr or cfg.train.lr})
+    return groups
 
 
 def _reject_in_cohort(cfg):

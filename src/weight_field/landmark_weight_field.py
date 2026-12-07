@@ -2,7 +2,7 @@
 template's ``heatmap_<label>`` landmarks, with a per-landmark decay, a
 per-landmark importance (peak weight), and a floor.
 
-Distinct from ``field_weights.py``: that module turns an ALREADY-BAKED point
+Distinct from ``resnet_flow/losses/field_weights.py``: that module turns an ALREADY-BAKED point
 field into a runtime weight (generic, knows nothing about landmarks). This
 module is the thing that BAKES a landmark-derived field in the first place,
 offline, via ``scripts/weight_fields/write_landmark_weight_field.py``. The two

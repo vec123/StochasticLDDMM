@@ -186,6 +186,14 @@ class _MappingError:
     def _draw(self, template, sample):
         return _draw_pair_indices(template.points, sample.points, self.subsample_n)
 
+    def to(self, device):
+        """Every tensor held here (the point-weight fields) on ``device``, beside the
+        batches it is gathered against."""
+        for name, value in vars(self).items():
+            if isinstance(value, torch.Tensor):
+                setattr(self, name, value.to(device))
+        return self
+
 
 class UnidirectionalMappingError(_MappingError):
     """Forward-only mapping error: D(φ(T), S) and the forward kinetic energy.
