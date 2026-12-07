@@ -1,0 +1,69 @@
+# The mixing model on a SYNTHETIC cohort sampled from the hands' fitted model: the
+# check that the stochastic_lddmm objective recovers a model it can represent. The truth
+# (scripts/synthesize_fitted.py): zero drift, and the mixing field fitted to the real
+# hands' covariance, which reproduces 0.9 of their variance. Otherwise the last
+# stochastic_lddmm_mixing run: its noise settings, the drift pinned by a huge kinetic weight.
+#
+# If training ends near the truth, the objective works and the real hands are simply
+# not the model's maximum-likelihood fit; if it stalls as on the real hands (0.3 of
+# the variance), the objective is at fault.
+#
+# From the repository root:
+#   python scripts/synthesize_fitted.py "outputs/hands/variational_mixing copy"
+#   python -m src.resnet_lddmm.resnet_flow.cli configs/hands/fitted_synthetic.yaml
+#   python scripts/noise_report.py outputs/hands/fitted_synthetic
+#
+# The report reads data/hands_fitted_synthetic/truth.npz: look at "model vs truth"
+# against the floor "data vs truth" (how far 40 samples are from their own model).
+
+source: data/hands_fitted_synthetic/shapes
+target: data/hands_fitted_synthetic/template.npy
+output_dir: outputs/hands/fitted_synthetic
+dim: 2
+
+field:
+  kind: time_varying
+  num_steps: 10
+  width: 64
+
+integrator:
+  kind: heun
+  substeps: 1
+  last_substeps: 8
+
+noise:
+  kind: kernel_grid
+  kernel: gaussian
+  radius: 0.15
+  spacing: 0.1
+  amplitude: 0.01
+  amplitudes: mixing
+  channels: 64
+  learn: true
+  entropy: 0.01
+  mc_samples: 2
+  antithetic: true
+  eval_policy: zero
+
+control:
+  kind: guided
+  refresh_every: 10                     # recompute the guide's drift path every 10 steps
+
+loss:
+  objective: stochastic_lddmm
+  data_name: gaussian
+  sigma: 0.005
+  kinetic_weight: 5.0e+7                # pins the drift at zero, as the truth has it
+  subsample_M: 0
+
+train:
+  mode: cohort
+  steps: 3001
+  batch: 40
+  lr: 1.0e-3
+  grad_clip: 1000.0
+  seed: 0
+  log_every: 50
+  val_every: 100
+  save_every: 500
+  export_shapes: 4

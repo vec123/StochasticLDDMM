@@ -1,0 +1,68 @@
+# The stochastic LDDMM model on a SYNTHETIC hands cohort with a known noise field: the
+# check that training recovers where and in which direction shapes vary before
+# trusting it on the real hands. Identical to stochastic_lddmm.yaml but for the data.
+#
+# The truth (scripts/synthesize_cohort.py defaults): zero drift; noise growing with
+# distance from the template's centroid, twice as strong at the outermost landmark
+# as at the centroid, its ellipses twice as long tangentially as radially;
+# σ_obs = 0.005 in raw units (about 0.0055 in the normalised frame, where
+# loss.sigma lives).
+#
+# From the repository root:
+#   python scripts/synthesize_cohort.py
+#   python -m src.resnet_lddmm.resnet_flow.cli configs/hands/synthetic.yaml
+#   python scripts/noise_report.py outputs/hands/synthetic
+#
+# The report compares against data/hands_synthetic/truth.npz: look at "local noise
+# at the template, model vs truth" and at map.png, against the floor "data vs truth".
+
+source: data/hands_synthetic/shapes
+target: data/hands_synthetic/template.npy
+output_dir: outputs/hands/synthetic
+dim: 2
+
+field:
+  kind: time_varying
+  num_steps: 15
+  width: 64
+
+integrator:
+  kind: heun
+  substeps: 1
+  last_substeps: 8                      # the last block's substeps, halving towards t = 1
+
+noise:
+  kind: kernel_grid
+  kernel: gaussian
+  radius: 0.15
+  spacing: 0.1
+  amplitude: 0.01
+  amplitudes: per_centre_matrix
+  learn: true
+  entropy: 0.01
+  mc_samples: 1
+  antithetic: false
+  #eval_policy: sample
+  eval_policy: zero
+control:
+  kind: guided
+  refresh_every: 10
+
+loss:
+  objective: stochastic_lddmm
+  data_name: gaussian
+  sigma: 0.005
+  kinetic_weight: 500
+  subsample_M: 0
+
+train:
+  mode: cohort
+  steps: 3000
+  batch: 10
+  lr: 1.0e-3
+  grad_clip: 1000.0
+  seed: 0
+  log_every: 50
+  val_every: 100
+  save_every: 100
+  export_shapes: 4
