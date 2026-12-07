@@ -8,6 +8,7 @@ orchestrator.
 import torch
 
 from src.resnet_lddmm.learning.callbacks.checkpointing import CheckpointWriter
+from src.resnet_lddmm.learning.callbacks.validation import ValidationRunner
 from src.resnet_lddmm.learning.trainers.E3_end2end import TrainingOrchestrator
 from src.resnet_lddmm.resnet_flow.assembly import build
 from src.resnet_lddmm.resnet_flow.callbacks import (
@@ -53,18 +54,23 @@ def restore_from(cfg, stepper):
     # silently would leave the run initialised from LESS than the config says --
     # the one failure mode a partial restore has to be loud about, since a flow
     # that quietly stayed random still trains and still converges to something.
-    missing = [p for p in init.parts if p not in state]
+    parts = init.parts
+    if parts is None:
+        # Everything the file carries: older checkpoints and deterministic runs
+        # have no noise, controls or sampler part.
+        parts = tuple(p for p in type(init).PARTS if p in state)
+    missing = [p for p in parts if p not in state]
     if missing:
         raise ValueError(
             f"{ref.path} has no {', '.join(missing)} to restore; it holds "
             f"{sorted(k for k in state if k != 'path')}. Adjust init.parts."
         )
 
-    stepper.load_state_dict({p: state[p] for p in init.parts})
+    stepper.load_state_dict({p: state[p] for p in parts})
 
     written_at = checkpoint_step(state)
     start_step = (written_at + 1) if (init.continue_step_count and written_at is not None) else 0
-    print(f"[INIT] restored {', '.join(init.parts)} from {ref.path}"
+    print(f"[INIT] restored {', '.join(parts)} from {ref.path}"
           + (f" (step {written_at}); continuing from step {start_step}"
              if start_step else " (step counter starts at 0)"))
     return start_step
@@ -133,6 +139,12 @@ def run(cfg: ExperimentCfg, callbacks=None):
         # trajectory export, since both write .vtp and are read the same way.
         callbacks.append(PoseShapeExporter(every_n_steps=save_every,
                                            export_shapes=export_shapes or 2))
+
+    # train.val_every: the loss in eval mode, on the training batches. With noise and
+    # noise.eval_policy "zero" that scores the drift alone, the one number a noisy
+    # and a deterministic run share. Every callback sees it as on_validation_end.
+    if cfg.train.val_every:
+        callbacks.append(ValidationRunner(loader, every_n_steps=cfg.train.val_every))
 
     # The loss breakdown as JSON. LAST in the list on purpose: metrics is one dict
     # shared by every callback, so running last is what lets DiagnosticsCallback's

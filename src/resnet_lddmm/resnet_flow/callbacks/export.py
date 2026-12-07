@@ -15,6 +15,9 @@ class TrajectoryExporter(Callback):
     Calls io.export_trajectory() at its cadence to save deformed shapes
     at each integration step, with velocity fields attached.
     Supports selective export in cohort mode via export_shapes and export_strategy.
+
+    Training steps go to trajectories/step_N/, validation passes (train.val_every)
+    to val_trajectories/step_N/, with the same layout.
     """
 
     def __init__(self, every_n_steps=100, export_shapes=0, export_strategy="sequential", rng=None):
@@ -23,6 +26,7 @@ class TrajectoryExporter(Callback):
         self.export_shapes = export_shapes  # 0 = all shapes
         self.export_strategy = export_strategy  # sequential | random
         self.rng = rng  # torch.Generator for random selection
+        self._shape_indices = None  # the batch positions the last training export chose
 
     def on_step_end(self, ctx, step, metrics, batch, pred):
         """Export trajectory if due, in BOTH coordinate spaces.
@@ -37,27 +41,65 @@ class TrajectoryExporter(Callback):
         """
         if not self._due(step):
             return
+        self._export(ctx, step, batch, pred, "trajectories", choose=True)
+
+    def on_validation_end(self, ctx, step, metrics, batch, pred):
+        """Export the validation pass's trajectory to val_trajectories/step_N/.
+
+        No cadence check: ValidationRunner already fires on train.val_every. With
+        noise.eval_policy "zero" this is the drift alone; with "sample", the first
+        Monte Carlo path, steered by the path control as in training. The stepper's
+        last_result is the validation pass's here, so the backward and full
+        trajectories are its own too.
+
+        Exports the batch positions the last training export chose, so the two
+        directories show the same shapes whenever the batches match (full batch).
+        """
+        self._export(ctx, step, batch, pred, "val_trajectories",
+                     choose=self._shape_indices is None)
+
+    def _export(self, ctx, step, batch, pred, subdir, choose):
+        """Write both coordinate spaces under subdir/step_N/.
+
+        Args:
+            choose: pick the shapes afresh; otherwise reuse the last training
+                export's choice
+        """
+        # Trajectory is in the prediction (first return value from stepper.train_step)
+        if pred is None:
+            print(f"[TrajectoryExporter] Step {step}: pred is None, skipping")
+            return
+        # One choice for both spaces: a random strategy drawing per space would
+        # write different shapes to world/ and normalized/.
+        if choose:
+            self._shape_indices = self._choose(pred.points.shape[1])
 
         identity = FrameTransform.identity()
         world = self.transform if self.transform is not None else identity
         for space, transform in (("world", world), ("normalized", identity)):
             self._export_space(ctx, step, batch, pred, transform,
-                               f"{ctx.log_dir}/trajectories/step_{step}/{space}")
+                               f"{ctx.log_dir}/{subdir}/step_{step}/{space}",
+                               self._shape_indices)
 
-    def _export_space(self, ctx, step, batch, pred, transform, base_out_dir):
+    def _choose(self, num_shapes):
+        """Batch positions to export: all, or export_shapes of them by export_strategy."""
+        if self.export_shapes == 0:
+            return list(range(num_shapes))
+        num_to_export = min(self.export_shapes, num_shapes)
+        if self.export_strategy == "random":
+            return torch.randperm(num_shapes, generator=self.rng)[:num_to_export].tolist()
+        return list(range(num_to_export))
+
+    def _export_space(self, ctx, step, batch, pred, transform, base_out_dir, shape_indices):
         """Write one coordinate space's worth of trajectory files.
 
         Args:
             transform: applied via invert(); pass an identity transform to stay in
                 the normalised frame
             base_out_dir: destination for this space
+            shape_indices: batch positions to write
         """
-        # Trajectory is in the prediction (first return value from stepper.train_step)
-        if pred is None:
-            print(f"[TrajectoryExporter] Step {step}: pred is None, skipping")
-            return
-
-        # pred is a Trajectory object (from stepper.train_step return)
+        # pred is a Trajectory object (from stepper.train_step or eval_step)
         traj = pred
 
         # Get batch geometry for faces (optional—point clouds work without faces)
@@ -67,20 +109,8 @@ class TrajectoryExporter(Callback):
         sample_faces = sample.faces if hasattr(sample, "faces") and sample.faces is not None else None
 
         try:
-            # Extract number of shapes in batch (B dimension)
-            num_shapes = traj.points.shape[1]
-
-            # Determine which shapes to export
-            if self.export_shapes == 0:
-                # Export all shapes
-                shape_indices = list(range(num_shapes))
-            else:
-                # Export subset
-                num_to_export = min(self.export_shapes, num_shapes)
-                if self.export_strategy == "random":
-                    shape_indices = torch.randperm(num_shapes, generator=self.rng)[:num_to_export].tolist()
-                else:  # sequential
-                    shape_indices = list(range(num_to_export))
+            # A smaller batch than the one the choice was made for: skip what it lacks
+            shape_indices = [i for i in shape_indices if i < traj.points.shape[1]]
 
             # Export forward trajectory for selected shapes
             for shape_idx in shape_indices:

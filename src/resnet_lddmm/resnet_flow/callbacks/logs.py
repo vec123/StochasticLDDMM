@@ -37,6 +37,12 @@ class VerboseCallback(Callback):
 
         print(progress)
 
+    def on_validation_end(self, ctx, step, metrics, batch, pred):
+        """Print the eval-mode loss (train.val_every)."""
+        print(f"  val {step+1:4d}  | loss: {metrics.get('loss', 0.0):.6f}"
+              + "".join(f" | {key}: {metrics[key]:.6f}" for key in sorted(metrics)
+                        if key != "loss"))
+
     def _due(self, step):
         """Check if we should log this step."""
         return step % self.every_n_steps == 0 or step == 0
@@ -93,6 +99,9 @@ class LossLogger(Callback):
     pose, a mode that does not apply -- and it is worth seeing explicitly, because a
     term silently returning None looks exactly like a term that is satisfied.
 
+    Validation passes (train.val_every) append the same record, computed in eval
+    mode, to ``loss_logs/val_history.jsonl``.
+
     History goes to ``loss_logs/loss_history.jsonl``, one record per line. Not a CSV
     (as ``PoseLogger`` uses) because the key set is NOT fixed across steps: terms
     that return None vanish from the breakdown, so a header written at step 0 would
@@ -139,6 +148,16 @@ class LossLogger(Callback):
             print(f"[LossLogger] Failed to log losses at step {step}: {e}")
             import traceback
             traceback.print_exc()
+
+    def on_validation_end(self, ctx, step, metrics, batch, pred):
+        """Append the validation pass's record to val_history.jsonl.
+
+        No cadence check: ValidationRunner already fires on its own.
+        """
+        if self.log_dir is None:
+            return
+        with open(os.path.join(self.log_dir, "val_history.jsonl"), "a") as f:
+            f.write(json.dumps(self._record(ctx, step, metrics)) + "\n")
 
     def _record(self, ctx, step, metrics):
         """Split the metrics dict into weighted terms and everything else.
