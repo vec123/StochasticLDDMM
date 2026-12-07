@@ -26,8 +26,9 @@ class NoiseField(nn.Module, abc.ABC):
     Shapes throughout: x is [B, N, D] (B shapes, N points), an increment dw is
     [B, J] (one per shape, shared by its N points).
 
-    ``displacement`` is the hot path. ``coefficients``, ``ito_correction`` and
-    ``covariance`` exist for tests and diagnostics; the step does not need them.
+    ``displacement`` is the hot path, read through ``at(x)`` by the integrators.
+    ``coefficients``, ``ito_correction`` and ``covariance`` exist for tests and
+    diagnostics; the step does not need them.
     """
 
     @property
@@ -39,6 +40,10 @@ class NoiseField(nn.Module, abc.ABC):
     def is_null(self) -> bool:
         """True for a field that is identically zero, so a driver can skip it."""
         return False
+
+    def at(self, x: Tensor) -> "NoiseAt":
+        """The fields at the points x, for several reads there (see NoiseAt)."""
+        return NoiseAt(self, x)
 
     @abc.abstractmethod
     def displacement(self, x: Tensor, dw: Tensor) -> Tensor:
@@ -91,6 +96,35 @@ class NoiseField(nn.Module, abc.ABC):
         cy = cx if y is None else self.coefficients(y)
         return torch.einsum("bndl,bmel->bnmde", cx, cy)
 
+    def gram(self, x: Tensor) -> Tensor:
+        """Σ_l σ_l(x) σ_l(x)ᵀ over all N points at once, as [B, N·D, N·D].
+
+        The covariance per unit time of the whole point set's displacement: what a
+        guided path control inverts (controls.guided).
+        """
+        c = self.coefficients(x).flatten(1, 2)                 # [B, N·D, J]
+        return c @ c.transpose(1, 2)
+
+    def adjoint(self, x: Tensor, y: Tensor) -> Tensor:
+        """σ(x)ᵀ y: [B, J] for a covector y [B, N, D] on the points."""
+        return torch.einsum("bndl,bnd->bl", self.coefficients(x), y)
+
+    def smoothness(self):
+        """A prior on the field's LEARNED spatial parameters, as a scalar; None if none.
+
+        Called once per training step and weighted by noise.smoothness. A field
+        with nothing learned per location returns None, which the loss skips.
+        """
+        return None
+
+    def entropy(self):
+        """−∫_Ω log det σ(x)σ(x)ᵀ dx over the field's entropy domain, a scalar; None if none.
+
+        Called once per training step and weighted by noise.entropy. A field with
+        nothing learned, or no domain set, returns None, which the loss skips.
+        """
+        return None
+
     def _check(self, x: Tensor, dw: Tensor = None):
         """Shape guard shared by the concrete fields' public methods."""
         if x.dim() != 3:
@@ -100,3 +134,34 @@ class NoiseField(nn.Module, abc.ABC):
                 f"increment must be [B, J] = [{x.shape[0]}, {self.channels}] "
                 f"for points {tuple(x.shape)}, got {tuple(dw.shape)}"
             )
+
+
+class NoiseAt:
+    """A noise field at one point set x: σ(x), read more than once.
+
+    A substep reads σ at its start point several times -- the displacement of
+    its increment, and a path control's σ(q)ᵀ -- and for a kernel field every
+    read rebuilds the same kernel matrix. ``noise.at(x)`` is where a field keeps
+    what does not depend on the increment, so it is evaluated once; this default
+    has nothing to keep and forwards to the field's own methods.
+
+    Attributes:
+        noise: the NoiseField
+        points: x, [B, N, D]
+    """
+
+    def __init__(self, noise: NoiseField, points: Tensor):
+        self.noise = noise
+        self.points = points
+
+    def displacement(self, dw: Tensor) -> Tensor:
+        """σ(x) dw, [B, N, D]; see NoiseField.displacement."""
+        return self.noise.displacement(self.points, dw)
+
+    def adjoint(self, y: Tensor) -> Tensor:
+        """σ(x)ᵀ y, [B, J]; see NoiseField.adjoint."""
+        return self.noise.adjoint(self.points, y)
+
+    def ito_correction(self) -> Tensor:
+        """½ Σ_l (σ_l · ∇) σ_l (x), [B, N, D]; see NoiseField.ito_correction."""
+        return self.noise.ito_correction(self.points)

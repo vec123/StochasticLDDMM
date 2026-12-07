@@ -71,8 +71,12 @@ class PathSampler:
         if self.policy == "zero" or spec.channels == 0:
             return BrownianPath.zeros(spec, dtype=dtype, device=device)
         dw = torch.randn(spec.shape, generator=self.generator, dtype=dtype)
-        dw = dw * spec.increment_variance ** 0.5
-        return BrownianPath(dw.to(device) if device is not None else dw)
+        if spec.grid is None:
+            dw = dw * spec.increment_variance ** 0.5
+        else:
+            # Each increment scaled by its own substep; 0 where a block has no substep r.
+            dw = dw * spec.variances(dtype).sqrt()[:, :, None, None]
+        return BrownianPath(dw.to(device) if device is not None else dw, grid=spec.grid)
 
     # -- checkpointing ------------------------------------------------------
 

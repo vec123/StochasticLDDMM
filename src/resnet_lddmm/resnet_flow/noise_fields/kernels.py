@@ -37,6 +37,10 @@ class RadialKernel(abc.ABC):
 
     name: str
     support: float = math.inf  # in units of ρ; k(r) = 0 for r >= support · ρ
+    # k(|x − δ|) = Π_d k(|x_d − δ_d|): true of the Gaussian alone. On a grid of
+    # centres the kernel matrix is then an outer product of one factor per axis
+    # (KernelGridNoise), D·n evaluations per point instead of n^D.
+    separable: bool = False
 
     def __init__(self, radius: float):
         if not radius > 0:
@@ -54,6 +58,10 @@ class RadialKernel(abc.ABC):
         """
         return self.slope_ratio(r / self.radius) / self.radius ** 2
 
+    def along_axis(self, offset: Tensor) -> Tensor:
+        """The factor one axis contributes for signed offsets x_d − δ_d; separable kernels only."""
+        raise NotImplementedError(f"{type(self).__name__} is not separable")
+
     @abc.abstractmethod
     def profile(self, s: Tensor) -> Tensor:
         """f(s), s = r/ρ >= 0."""
@@ -70,6 +78,10 @@ class Gaussian(RadialKernel):
     """f(s) = exp(-s²/2). Smooth everywhere; infinite support."""
 
     name = "gaussian"
+    separable = True
+
+    def along_axis(self, offset):
+        return self.profile(offset / self.radius)
 
     def profile(self, s):
         return torch.exp(-0.5 * s * s)
