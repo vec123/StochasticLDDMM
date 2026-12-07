@@ -1,0 +1,53 @@
+# Likelihood fit of a compact stochastic LDDMM noise field by guided-bridge MCEM.
+# Drift is fixed to zero by scripts/fit_noise_bridge.py during this experiment.
+
+source: data/hands_aligned/shapes
+target: data/hands_aligned/template.npy
+output_dir: outputs/hands/bridge_em
+dim: 2
+dtype: float64
+
+field:
+  kind: time_varying
+  num_steps: 10
+  width: 64
+
+integrator:
+  kind: heun
+  substeps: 1
+  last_substeps: 4
+
+noise:
+  kind: kernel_grid
+  kernel: gaussian
+  radius: 0.45
+  spacing: 0.5
+  amplitude: 0.01
+  amplitudes: mixing
+  channels: 10
+  learn: true
+  smoothness: 0.0
+  entropy: 0.0
+  seed: 7
+  mc_samples: 1
+  antithetic: false
+  eval_policy: sample
+
+control:
+  kind: guided
+  correction: false
+  refresh_every: 1
+
+loss:
+  objective: stochastic_lddmm
+  data_name: gaussian
+  sigma: 0.005
+  kinetic_weight: 1.0
+  subsample_M: 0
+
+train:
+  mode: cohort
+  steps: 1
+  batch: 40
+  lr: 0.01
+  seed: 7

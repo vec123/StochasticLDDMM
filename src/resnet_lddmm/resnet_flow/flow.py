@@ -78,7 +78,7 @@ class Flow(nn.Module):
                         channels=self.noise.channels, grid=grid)
 
     def realize(self, code: Optional[Tensor] = None, path: Optional[BrownianPath] = None,
-                control=None) -> FlowRealization:
+                control=None, record_bridge: bool = False) -> FlowRealization:
         """Bind this flow to a code and a path: the map one step applies everywhere.
 
         Args:
@@ -86,11 +86,13 @@ class Flow(nn.Module):
             path: Brownian increments [K, R, B, J], or None for the drift alone
             control: u(k, r, here) -> [B, J], a path posterior's control
                 (controls/), or None for the prior
+            record_bridge: retain effective Brownian increments and proposal/prior
+                log-density ratios for likelihood-based bridge inference
 
         Returns:
             FlowRealization
         """
-        return FlowRealization(self, code, path, control)
+        return FlowRealization(self, code, path, control, record_bridge=record_bridge)
 
     def forward(self, *args, **kwargs):
         raise TypeError(

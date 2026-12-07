@@ -75,6 +75,9 @@ class Dynamics:
     noise: NoiseField = dataclasses.field(default_factory=NoNoise)
     path: Optional[BrownianPath] = None
     control: Optional[Callable] = None
+    record_bridge: bool = False
+    bridge_increments: list = dataclasses.field(default_factory=list, repr=False, compare=False)
+    bridge_log_ratios: list = dataclasses.field(default_factory=list, repr=False, compare=False)
 
     def __post_init__(self):
         if self.steps < 1:
@@ -159,6 +162,9 @@ class Dynamics:
         """
         dw = self.path.increment(k, r)
         if self.control is None:
+            if self.record_bridge:
+                self.bridge_increments.append((k, r, dw))
+                self.bridge_log_ratios.append(dw.new_zeros(dw.shape[0]))
             return dw, None
         steering = self.control(k, r, here)
         if not isinstance(steering, Steering):
@@ -167,10 +173,21 @@ class Dynamics:
         h = self.width(k, r)
         cost = 0.5 * h * u.pow(2).sum(-1)
         if L is None:
-            return dw + h * u, cost
+            effective = dw + h * u
+            if self.record_bridge:
+                ratio = 0.5 * (dw.pow(2).sum(-1) - effective.pow(2).sum(-1)) / h
+                self.bridge_increments.append((k, r, effective))
+                self.bridge_log_ratios.append(ratio)
+            return effective, cost
         log_det = 2.0 * torch.diagonal(L, dim1=-2, dim2=-1).log().sum(-1)
         cost = cost + 0.5 * (L.pow(2).sum((-2, -1)) - L.shape[-1] - log_det)
-        return (L @ dw.unsqueeze(-1)).squeeze(-1) + h * u, cost
+        effective = (L @ dw.unsqueeze(-1)).squeeze(-1) + h * u
+        if self.record_bridge:
+            ratio = (0.5 * (dw.pow(2).sum(-1) - effective.pow(2).sum(-1)) / h
+                     + 0.5 * log_det)
+            self.bridge_increments.append((k, r, effective))
+            self.bridge_log_ratios.append(ratio)
+        return effective, cost
 
     def check(self, q: Tensor):
         """Points must be one [B, N, D] batch, B the path's."""

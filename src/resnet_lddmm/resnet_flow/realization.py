@@ -24,7 +24,8 @@ class FlowRealization:
     applied.
     """
 
-    def __init__(self, flow, code: Optional[Tensor] = None, path=None, control=None):
+    def __init__(self, flow, code: Optional[Tensor] = None, path=None, control=None,
+                 record_bridge: bool = False):
         """Bind a flow to a code, a path and (for a posterior) a path control.
 
         Args:
@@ -32,10 +33,13 @@ class FlowRealization:
             code: [B, n_z] per-shape code, or None for an unconditioned field
             path: BrownianPath [K, R, B, J], or None for the drift alone
             control: u(k, r, here) -> [B, J] steering the path (see Dynamics), or None
+            record_bridge: retain the effective Brownian increments and proposal/prior
+                log-density ratios for likelihood-based bridge inference
         """
         self.flow = flow
         self.dynamics = Dynamics(flow.field, flow.num_steps, code=code,
-                                 noise=flow.noise, path=path, control=control)
+                                 noise=flow.noise, path=path, control=control,
+                                 record_bridge=record_bridge)
 
     @property
     def code(self) -> Optional[Tensor]:
